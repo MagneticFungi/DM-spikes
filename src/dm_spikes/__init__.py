@@ -6,6 +6,8 @@ from .adiabatic_map import (
 )
 from .annihilations import rho_spike
 from .eddington import make_eddington_df
+from .density_models import PowerLawPotential, power_law_df
+from .power_law_actions import PowerLawActionTable, build_power_law_action_table
 from .final_profile import (
     make_final_distribution,
     make_final_profile,
@@ -48,6 +50,10 @@ __all__ = [
     "SelfConsistentResult",
     "SelfConsistentConvergenceError",
     "make_eddington_df",
+    "PowerLawPotential",
+    "power_law_df",
+    "PowerLawActionTable",
+    "build_power_law_action_table",
     "make_initial_potential",
     "rho_spike",
     "core_radius",

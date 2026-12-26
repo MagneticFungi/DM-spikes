@@ -1,15 +1,19 @@
 """Numerical adiabatic mapping through conservation of radial action."""
 
 from collections.abc import Callable
+import math
 from math import fsum
 import warnings
 
 import numpy as np
 from scipy.integrate import IntegrationWarning, quad
+from scipy.interpolate import RectBivariateSpline
 from scipy.optimize import brentq, minimize_scalar, root_scalar
+from scipy.special import expit, logit
+
+
 
 from .constants import G
-
 
 Potential = Callable[[float], float]
 
@@ -42,7 +46,8 @@ def _potential_value(potential, radius, *, allow_negative_infinity=False):
         value = potential(float(radius))
     except Exception as exc:
         raise ValueError(
-            f"potential could not be evaluated at r={radius:.17g}."
+            f"potential could not be evaluated at r={radius:.17g}: "
+            f"{type(exc).__name__}: {exc}"
         ) from exc
     if allow_negative_infinity:
         array = np.asarray(value)
@@ -73,10 +78,92 @@ def _radius_from_log(log_radius):
     return float(np.exp(log_radius))
 
 
-def _find_effective_minimum(L, potential, root_xtol, maxiter, max_expansions):
-    """Bracket the unique minimum from r = 1, then refine it in log(r)."""
+def _orbit_energy_coordinates(energy, potential):
+    """Use the central offset only when it reduces the energy scale.
+
+    Near escape, E and Phi(r) are small already. Subtracting Phi(0) from
+    both would manufacture a cancellation between large, rounded values.
+    Return the same coordinate choice to turning points and action integrals.
+    """
+    offset = getattr(potential, "offset_from_center", None)
+    if callable(offset):
+        center = _finite_scalar(potential.central_potential, "central potential")
+        reduced = fsum((energy, -center))
+        if abs(reduced) < abs(energy):
+            return offset, reduced
+    return None, None
+
+
+def _mass_circular_log_radius(L, log_momentum_squared, root_xtol, maxiter, max_expansions):
+    """Solve G*M(<r)*r=L**2 for a declared nonnegative spherical mass.
+
+    Work in log radius and use a bounded residual. Neither the energy zero
+    nor overflow in M*r or L**2 affects this search. The provider returns
+    log(G*M*r); -infinity denotes an empty enclosed mass.
+    """
+    target = 2.0 * math.log(L)
+
+    def residual(coordinate):
+        _radius_from_log(coordinate)
+        value = float(log_momentum_squared(coordinate))
+        if math.isnan(value):
+            raise FloatingPointError("circular-orbit mass relation returned NaN")
+        return math.tanh(0.5 * (value - target))
+
+    previous = 0.0
+    previous_value = residual(previous)
+    if previous_value == 0.0:
+        return previous
+    direction = 1.0 if previous_value < 0.0 else -1.0
+    for _ in range(max_expansions):
+        following = previous + direction * _LOG_RADIUS_STEP
+        try:
+            value = residual(following)
+        except OverflowError as exc:
+            raise RuntimeError("circular-orbit mass root exceeds the numerical radius range") from exc
+        if value == 0.0:
+            return float(following)
+        if (value > 0.0) != (previous_value > 0.0):
+            return float(brentq(residual, *sorted((previous, following)),
+                                xtol=root_xtol, rtol=_MIN_BRENT_RTOL, maxiter=maxiter))
+        previous, previous_value = following, value
+    raise RuntimeError("could not bracket circular-orbit mass root within max_expansions")
+
+
+def _find_effective_minimum(L, potential, root_xtol, maxiter, max_expansions, *, _cache=None):
+    """Find the minimum analytically, by enclosed mass, or by minimization."""
+    key = (id(potential), L, root_xtol, maxiter, max_expansions)
+    if _cache is not None and key in _cache:
+        return _cache[key]
+    analytic = getattr(potential, "circular_log_radius", None)
+    mass_relation = getattr(potential, "log_circular_momentum_squared", None)
+    if L > 0.0 and (callable(analytic) or callable(mass_relation)):
+        log_radius = (float(analytic(L)) if callable(analytic) else
+                      _mass_circular_log_radius(L, mass_relation, root_xtol, maxiter, max_expansions))
+        radius = _radius_from_log(log_radius)
+        energy = effective_potential(radius, L, potential)
+        # The circular kinetic scale remains resolved when an arbitrary
+        # additive potential offset hides differences between neighboring Phi.
+        scale = math.exp(2.0 * (math.log(L) - log_radius))
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise FloatingPointError("circular kinetic scale is outside float64")
+        result = log_radius, energy, scale
+        if _cache is not None:
+            _cache[key] = result
+        return result
+    has_center_offset = callable(getattr(potential, "offset_from_center", None))
+    offset = None
+    if has_center_offset:
+        offset, _ = _orbit_energy_coordinates(effective_potential(1.0, L, potential), potential)
+
     def value(log_radius):
-        return effective_potential(_radius_from_log(log_radius), L, potential)
+        radius = _radius_from_log(log_radius)
+        if callable(offset):
+            return fsum((
+                _finite_scalar(offset(radius), "potential offset"),
+                0.5 * (L / radius)**2,
+            ))
+        return effective_potential(radius, L, potential)
 
     center = 0.0
     center_value = value(center)
@@ -123,6 +210,16 @@ def _find_effective_minimum(L, potential, root_xtol, maxiter, max_expansions):
                 "max_expansions."
             )
 
+    # The minimum may lie far from r=1. Choose the better energy zero there,
+    # then hold it fixed throughout refinement. Reevaluate stored values in
+    # that same convention before comparing them with the refined minimum.
+    if has_center_offset:
+        offset, _ = _orbit_energy_coordinates(
+            effective_potential(_radius_from_log(best_log), L, potential), potential,
+        )
+        best_value = value(best_log)
+        flat_bracket = any(value(endpoint) == best_value for endpoint in bracket)
+
     minimum = minimize_scalar(
         value,
         bounds=bracket,
@@ -153,7 +250,15 @@ def _find_effective_minimum(L, potential, root_xtol, maxiter, max_expansions):
             "The effective-potential minimum cannot be resolved at the "
             "available numerical precision."
         )
-    return float(best_log), float(best_value), float(local_energy_scale)
+    if callable(offset):
+        best_value = fsum((
+            _finite_scalar(potential.central_potential, "central potential"),
+            best_value,
+        ))
+    result = float(best_log), float(best_value), float(local_energy_scale)
+    if _cache is not None:
+        _cache[key] = result
+    return result
 
 
 def _expand_turning_root(
@@ -238,12 +343,16 @@ def find_turning_points(
     max_expansions=2048,
     orbit_atol=0.0,
     orbit_rtol=32.0 * _FLOAT_EPS,
+    _minimum_cache=None,
 ):
     """Find the turning radii of a single bound orbit without radial bounds.
 
     The scalar potential must describe one effective-potential well over the
-    relevant positive radii. Searches begin at r = 1 in the potential's radius
-    units and expand by factors of two. For L = 0, a finite inner return is
+    relevant positive radii. For L > 0, declared exact power laws supply an
+    analytic circular radius; declared nonnegative spherical mass models
+    supply a monotone mass equation. Other potentials use minimization.
+    Numerical minimum searches begin at r = 1; turning-point searches
+    expand by factors of two from the minimum. For L = 0, a finite inner return is
     found if present; otherwise an allowed interval reaching the numerical
     center uses r_minus = 0. A negative-infinite central limit is accepted
     only during this inward radial search. Failure to find an outer return
@@ -260,6 +369,8 @@ def find_turning_points(
     if not callable(potential):
         raise TypeError("potential must be callable.")
 
+    offset, reduced_energy = _orbit_energy_coordinates(energy, potential)
+
     root_xtol, root_rtol, maxiter = _validate_solver_tolerances(
         root_xtol, root_rtol, maxiter
     )
@@ -273,17 +384,24 @@ def find_turning_points(
 
     def gap(log_radius, *, allow_singular_center=False):
         radius = _radius_from_log(log_radius)
-        potential_value = _potential_value(
-            potential, radius, allow_negative_infinity=allow_singular_center
-        )
-        if potential_value == -np.inf:
-            return np.inf
         centrifugal = 0.5 * (angular_momentum / radius) ** 2
         if not np.isfinite(centrifugal):
             raise FloatingPointError(
                 f"The centrifugal energy is not finite at r={radius:.17g}."
             )
-        result = fsum((energy, -potential_value, -centrifugal))
+        if reduced_energy is None:
+            potential_value = _potential_value(
+                potential, radius, allow_negative_infinity=allow_singular_center
+            )
+            if potential_value == -np.inf:
+                return np.inf
+            result = fsum((energy, -potential_value, -centrifugal))
+        else:
+            result = fsum((
+                reduced_energy,
+                -_finite_scalar(offset(radius), "potential offset"),
+                -centrifugal,
+            ))
         if not np.isfinite(result):
             raise FloatingPointError(
                 f"The radial energy gap is not finite at r={radius:.17g}."
@@ -297,6 +415,7 @@ def find_turning_points(
             root_xtol,
             maxiter,
             max_expansions,
+            _cache=_minimum_cache,
         )
     else:
         log_peak = 0.0
@@ -342,10 +461,13 @@ def find_turning_points(
         raise ValueError("No allowed radial interval exists for L = 0.")
     if angular_momentum > 0.0:
         peak_radius = _radius_from_log(log_peak)
-        peak_potential = _potential_value(potential, peak_radius)
+        peak_potential = (_potential_value(potential, peak_radius)
+                          if reduced_energy is None else
+                          _finite_scalar(offset(peak_radius), "potential offset"))
+        peak_energy = energy if reduced_energy is None else reduced_energy
         centrifugal = 0.5 * (angular_momentum / peak_radius) ** 2
         gap_resolution = 8.0 * _FLOAT_EPS * max(
-            abs(energy), abs(peak_potential), centrifugal
+            abs(peak_energy), abs(peak_potential), centrifugal
         )
         if peak_gap <= gap_resolution:
             raise FloatingPointError(
@@ -354,16 +476,19 @@ def find_turning_points(
                 "values; the orbit cannot be treated as circular."
             )
 
-    r_minus = _expand_turning_root(
-        log_peak,
-        -1.0,
-        gap,
-        root_xtol,
-        root_rtol,
-        maxiter,
-        max_expansions,
-        center_allowed=(angular_momentum == 0.0),
-    )
+    if angular_momentum == 0.0 and getattr(potential, "radial_center_allowed", False) is True:
+        r_minus = 0.0
+    else:
+        r_minus = _expand_turning_root(
+            log_peak,
+            -1.0,
+            gap,
+            root_xtol,
+            root_rtol,
+            maxiter,
+            max_expansions,
+            center_allowed=(angular_momentum == 0.0),
+        )
     r_plus = _expand_turning_root(
         log_peak,
         1.0,
@@ -399,6 +524,7 @@ def radial_action(
     radicand_atol=0.0,
     radicand_rtol=1e-10,
     return_error=False,
+    _minimum_cache=None,
 ):
     """Evaluate the normalized radial action for a supplied potential.
 
@@ -438,10 +564,13 @@ def radial_action(
         max_expansions=max_expansions,
         orbit_atol=orbit_atol,
         orbit_rtol=orbit_rtol,
+        _minimum_cache=_minimum_cache,
     )
 
     if r_minus == r_plus:
         return (0.0, 0.0) if return_error else 0.0
+
+    offset, reduced_energy = _orbit_energy_coordinates(energy, potential)
 
     if r_minus > 0.0:
         log_r_minus = np.log(r_minus)
@@ -467,22 +596,24 @@ def radial_action(
         if jacobian == 0.0:
             return 0.0
 
-        potential_value = _potential_value(potential, radius)
         centrifugal_twice = (angular_momentum / radius) ** 2
         if not np.isfinite(centrifugal_twice):
             raise FloatingPointError(
                 f"The centrifugal energy is not finite at r={radius:.17g}."
             )
-        radicand = 2.0 * fsum((
-            energy, -potential_value, -0.5 * centrifugal_twice
-        ))
+        if reduced_energy is None:
+            potential_value = _potential_value(potential, radius)
+            components = (energy, -potential_value, -0.5 * centrifugal_twice)
+        else:
+            potential_offset = _finite_scalar(offset(radius), "potential offset")
+            components = (reduced_energy, -potential_offset,
+                          -0.5 * centrifugal_twice)
+        radicand = 2.0 * fsum(components)
         if not np.isfinite(radicand):
             raise FloatingPointError(
                 f"The radial-action radicand is not finite at r={radius:.17g}."
             )
-        cancellation_error = 16.0 * _FLOAT_EPS * (
-            abs(energy) + abs(potential_value) + centrifugal_twice
-        )
+        cancellation_error = 16.0 * _FLOAT_EPS * sum(map(abs, components))
         radicand_tolerance = (
             radicand_atol + radicand_rtol * abs(radicand)
             + cancellation_error
@@ -510,7 +641,12 @@ def radial_action(
                 limit=int(limit),
             )
         except IntegrationWarning as exc:
-            raise RuntimeError("The radial-action quadrature did not converge.") from exc
+            raise RuntimeError(
+                "The radial-action quadrature did not converge at "
+                f"E={energy:.17g}, L={angular_momentum:.17g}, "
+                f"r_minus={r_minus:.17g}, r_plus={r_plus:.17g}; "
+                f"quadrature warning: {exc}"
+            ) from exc
 
     action = float(integral / np.pi)
     action_error = float(error / np.pi)
@@ -526,68 +662,6 @@ def radial_action(
     return (action, action_error) if return_error else action
 
 
-def radial_action_final_kepler(
-    E_prime,
-    L_prime,
-    M_bh,
-    G=G,
-    *,
-    action_atol=0.0,
-    action_rtol=1e-12,
-):
-    """Return the normalized radial action in the final Kepler potential.
-
-    The subtraction of nearly equal angular momenta cannot recover digits
-    absent from the float inputs. Values above the circular angular momentum
-    are invalid, never silently converted into a circular orbit.
-    ``action_atol`` and ``action_rtol`` distinguish a tiny invalid excess
-    from a clearly invalid one for diagnostic purposes; they do not clip it.
-    """
-    energy = _finite_scalar(E_prime, "E_prime")
-    angular_momentum = _finite_scalar(L_prime, "L_prime")
-    mass = _finite_scalar(M_bh, "M_bh")
-    gravitational_constant = _finite_scalar(G, "G")
-    action_atol = _finite_scalar(action_atol, "action_atol")
-    action_rtol = _finite_scalar(action_rtol, "action_rtol")
-
-    if energy >= 0.0:
-        raise ValueError("E_prime must be negative for a bound Kepler orbit.")
-    if angular_momentum < 0.0:
-        raise ValueError("L_prime must be non-negative.")
-    if mass <= 0.0 or gravitational_constant <= 0.0:
-        raise ValueError("M_bh and G must be positive.")
-    if action_atol < 0.0 or action_rtol < 0.0:
-        raise ValueError("action tolerances must be non-negative.")
-
-    circular_angular_momentum = (
-        gravitational_constant * mass / np.sqrt(-2.0 * energy)
-    )
-    if not np.isfinite(circular_angular_momentum):
-        raise FloatingPointError(
-            "The circular Kepler angular momentum is not finite at float64 "
-            "precision."
-        )
-    scale = max(
-        circular_angular_momentum,
-        angular_momentum,
-        np.finfo(float).tiny,
-    )
-    tolerance = action_atol + action_rtol * scale
-    action = circular_angular_momentum - angular_momentum
-    if action < 0.0:
-        if -action <= tolerance:
-            raise FloatingPointError(
-                "L_prime exceeds the computed circular Kepler angular "
-                "momentum by an amount close to the input precision; "
-                "the orbit cannot be classified as circular."
-            )
-        raise ValueError(
-            "L_prime exceeds the angular momentum of the circular Kepler "
-            "orbit at E_prime."
-        )
-    return float(action)
-
-
 def _automatic_energy_bracket(
     angular_momentum,
     potential,
@@ -597,6 +671,8 @@ def _automatic_energy_bracket(
     max_expansions,
     root_xtol,
     minimum_maxiter,
+    *,
+    _minimum_cache=None,
 ):
     """Bracket the target action using energies at positive trial radii."""
     def trial_energy(log_radius):
@@ -623,6 +699,7 @@ def _automatic_energy_bracket(
         log_minimum, energy_min, _ = _find_effective_minimum(
             angular_momentum, potential, root_xtol, minimum_maxiter,
             max_expansions,
+            _cache=_minimum_cache,
         )
         action_min = 0.0
         outward_start = log_minimum
@@ -634,7 +711,8 @@ def _automatic_energy_bracket(
         if energy_at_one <= energy_at_half and energy_at_one <= energy_at_two:
             # A radial orbit may have a finite-radius minimum.
             log_minimum, energy_min, _ = _find_effective_minimum(
-                0.0, potential, root_xtol, minimum_maxiter, max_expansions
+                0.0, potential, root_xtol, minimum_maxiter, max_expansions,
+                _cache=_minimum_cache,
             )
             action_min = 0.0
             outward_start = log_minimum
@@ -645,7 +723,8 @@ def _automatic_energy_bracket(
                 )
             # r=1 is inside the finite-radius minimum; move to its outer side.
             log_minimum, energy_min, _ = _find_effective_minimum(
-                0.0, potential, root_xtol, minimum_maxiter, max_expansions
+                0.0, potential, root_xtol, minimum_maxiter, max_expansions,
+                _cache=_minimum_cache,
             )
             action_min = 0.0
             outward_start = log_minimum
@@ -674,6 +753,7 @@ def _automatic_energy_bracket(
                         log_minimum, energy_min, _ = _find_effective_minimum(
                             0.0, potential, root_xtol, minimum_maxiter,
                             max_expansions,
+                            _cache=_minimum_cache,
                         )
                         action_min = 0.0
                         break
@@ -730,14 +810,29 @@ def _automatic_energy_bracket(
     )
 
 
-def solve_initial_energy(
+class _CenteredPotential:
+    """Use a supplied analytic Phi(r)-Phi(0) as the potential's energy zero."""
+
+    def __init__(self, potential):
+        self._offset = potential.offset_from_center
+        self.radial_center_allowed = getattr(potential, "radial_center_allowed", False)
+        # A constant energy shift leaves the force and circular radii unchanged.
+        for name in ("circular_log_radius", "log_circular_momentum_squared"):
+            method = getattr(potential, name, None)
+            if callable(method):
+                setattr(self, name, method)
+
+    def __call__(self, radius):
+        return self._offset(radius)
+
+
+def _solve_action_energy(
     E_prime,
     L_prime,
-    M_bh,
     potential,
+    final_potential,
     E_bracket=None,
     *,
-    G=G,
     energy_xtol=1e-12,
     energy_rtol=1e-10,
     maxiter=100,
@@ -745,13 +840,18 @@ def solve_initial_energy(
     action_match_rtol=1e-7,
     radial_action_kwargs=None,
     max_bracket_expansions=2048,
+    _target_action=None,
+    _refinement_attempt=False,
 ):
-    """Solve E(E_prime, L_prime) by conserving normalized radial action.
+    """Solve E(E_prime, L_prime) by conserving action in two potentials.
 
     By default, bound trial orbits at geometrically expanded radii bracket
     the initial energy. An explicit ``E_bracket=(E_min, E_max)`` remains
     available; both endpoints must correspond to bound initial orbits.
     Turning radii are found automatically for every trial energy. The
+    effective-potential minimum is reused within this solve at fixed L and
+    search settings. A change of energy zero reuses the bracket, endpoint
+    actions and circular radii; refined quadratures create a fresh cache. The
     potential must have a single relevant radial well. The geometric search
     is limited by ``max_bracket_expansions``. Brent solves on a fraction of
     the energy interval so its relative tolerance is unaffected by adding
@@ -759,13 +859,22 @@ def solve_initial_energy(
     energy differences at floating-point precision. ``potential(r)`` must
     return finite, numerically stable float values over the searched radii.
     Its energy zero must match the initial distribution function: the returned
-    E uses exactly that potential's energy convention. No profile-specific
-    offset correction or total action-error estimate is inferred here.
+    E uses exactly that potential's energy convention. If the initial
+    potential supplies a stable ``offset_from_center``, deeply bound orbits
+    are solved and checked in E-Phi(0). Only the returned energy is rounded
+    back to the original convention for evaluating the DF; recomputing its
+    action from that rounded scalar may lose the requested radial-action
+    precision for a nearly circular orbit.
+
+    If the residual check fails, one additional energy solve uses refined
+    action quadrature and turning-point tolerances. Its bracket and endpoint
+    actions are recomputed with those settings; checking only the old energy
+    cannot correct a root displaced by the original action evaluations.
     """
     energy_prime = _finite_scalar(E_prime, "E_prime")
     angular_momentum_prime = _finite_scalar(L_prime, "L_prime")
-    if not callable(potential):
-        raise TypeError("potential must be callable.")
+    if not callable(potential) or not callable(final_potential):
+        raise TypeError("both potentials must be callable.")
     if angular_momentum_prime < 0.0:
         raise ValueError("L_prime must be non-negative.")
 
@@ -776,6 +885,8 @@ def solve_initial_energy(
             or max_bracket_expansions < 1):
         raise ValueError("max_bracket_expansions must be a positive integer.")
     max_bracket_expansions = int(max_bracket_expansions)
+    if type(_refinement_attempt) is not bool:
+        raise TypeError("_refinement_attempt must be boolean")
     action_match_atol = _finite_scalar(
         action_match_atol, "action_match_atol"
     )
@@ -790,17 +901,19 @@ def solve_initial_energy(
         raise TypeError("radial_action_kwargs must be a dictionary or None.")
     else:
         radial_action_kwargs = dict(radial_action_kwargs)
-    if "return_error" in radial_action_kwargs:
+    if {"return_error", "_minimum_cache"} & radial_action_kwargs.keys():
         raise ValueError(
-            "radial_action_kwargs cannot override return_error."
+            "radial_action_kwargs cannot override return_error or the internal minimum cache."
         )
 
-    target_action = radial_action_final_kepler(
-        energy_prime,
-        angular_momentum_prime,
-        M_bh,
-        G=G,
-    )
+    minimum_cache = {}
+    target_action = (radial_action(
+        energy_prime, angular_momentum_prime, final_potential,
+        _minimum_cache=minimum_cache,
+        **radial_action_kwargs,
+    ) if _target_action is None else _finite_scalar(_target_action, "target_action"))
+    if target_action < 0.0:
+        raise ValueError("target_action must be nonnegative")
 
     action_kwargs = dict(radial_action_kwargs)
 
@@ -815,7 +928,7 @@ def solve_initial_energy(
     if (0.0 < target_action <= target_resolution
             and action_tolerance(target_action) < target_resolution):
         raise FloatingPointError(
-            "The positive final Kepler radial action is only a few float64 "
+            "The positive final radial action is only a few float64 "
             "spacings below the circular angular momentum; its requested "
             "relative accuracy cannot be certified from these inputs."
         )
@@ -836,6 +949,7 @@ def solve_initial_energy(
             energy,
             angular_momentum_prime,
             potential,
+            _minimum_cache=minimum_cache,
             **action_kwargs,
         )
 
@@ -855,6 +969,7 @@ def solve_initial_energy(
                 max_bracket_expansions,
                 minimum_xtol,
                 minimum_maxiter,
+                _minimum_cache=minimum_cache,
             )
         )
     else:
@@ -870,6 +985,65 @@ def solve_initial_energy(
             raise ValueError("E_bracket must be strictly increasing.")
         action_min = initial_action(energy_min)
         action_max = initial_action(energy_max)
+
+    energy_origin = 0.0
+
+    def restored_energy(value):
+        if energy_origin == 0.0:
+            return value
+        absolute_energy = fsum((energy_origin, value))
+        if value != 0.0 and absolute_energy == energy_origin:
+            raise FloatingPointError(
+                "The mapped energy rounds to the central potential; "
+                "it cannot be passed to the DF as an absolute float64 energy."
+            )
+        return absolute_energy
+
+    # Center the root solve without repeating the automatic bracket search.
+    # radial_action already uses E-Phi(0) for deeply bound endpoint orbits,
+    # so those endpoint actions belong to exactly the shifted energies below.
+    # Keep the original zero near escape to resolve the small binding energy.
+    offset = getattr(potential, "offset_from_center", None)
+    if callable(offset):
+        center = _finite_scalar(potential.central_potential, "central potential")
+        if center != 0.0 and abs(energy_max - center) < 0.5 * abs(center):
+            original_potential = potential
+            centered = _CenteredPotential(potential)
+            circular_energies = {}
+            for key, (log_radius, minimum_energy, scale) in list(minimum_cache.items()):
+                if key[0] != id(original_potential):
+                    continue
+                shifted_minimum = effective_potential(
+                    _radius_from_log(log_radius), key[1], centered,
+                )
+                minimum_cache[(id(centered), *key[1:])] = (
+                    log_radius, shifted_minimum, scale,
+                )
+                if key[1] == angular_momentum_prime:
+                    circular_energies[minimum_energy] = shifted_minimum
+
+            def shifted_endpoint(energy, action):
+                # A zero-action automatic endpoint is the circular minimum.
+                # Recompute its energy at the cached radius, rather than
+                # subtracting a large center from a rounded absolute minimum.
+                if E_bracket is None and action == 0.0 and energy in circular_energies:
+                    return circular_energies[energy], action
+                shifted = fsum((energy, -center))
+                if _orbit_energy_coordinates(energy, original_potential)[1] != shifted:
+                    # Generic potentials need not have their minimum at r=0.
+                    # Reevaluate endpoints that used a different coordinate.
+                    action = radial_action(
+                        shifted, angular_momentum_prime, centered,
+                        _minimum_cache=minimum_cache, **action_kwargs,
+                    )
+                return shifted, action
+
+            energy_min, action_min = shifted_endpoint(energy_min, action_min)
+            energy_max, action_max = shifted_endpoint(energy_max, action_max)
+            if E_bracket is not None:
+                E_bracket = (energy_min, energy_max)
+            potential = centered
+            energy_origin = center
 
     residual_min = action_min - target_action
     residual_max = action_max - target_action
@@ -934,7 +1108,7 @@ def solve_initial_energy(
         energy = float(energy_min + solution.root * energy_span)
 
     if target_action == 0.0 and matched_min and action_min == 0.0:
-        return energy
+        return restored_energy(energy)
 
     def checked_action(candidate, kwargs):
         action, quadrature_error = radial_action(
@@ -942,6 +1116,7 @@ def solve_initial_energy(
             angular_momentum_prime,
             potential,
             return_error=True,
+            _minimum_cache=minimum_cache,
             **kwargs,
         )
         tolerance = action_tolerance(action)
@@ -962,7 +1137,7 @@ def solve_initial_energy(
             f"action at E={energy:.17g}: {exc}"
         ) from exc
     if valid:
-        return energy
+        return restored_energy(energy)
     first_action = action
 
     # One bounded retry can expose inadequate quadrature or root resolution.
@@ -988,7 +1163,26 @@ def solve_initial_energy(
             f"action at E={energy:.17g}: {exc}"
         ) from exc
     if valid and abs(action - first_action) <= tolerance:
-        return energy
+        return restored_energy(energy)
+
+    if not _refinement_attempt:
+        # Tightening a quadrature can move the root. Solve the conservation
+        # equation again instead of searching only adjacent float64 values
+        # of an energy computed with the previous quadrature. Rebuild an
+        # automatic bracket, or reevaluate the caller's explicit endpoints;
+        # never reuse cached endpoint actions from the coarser solve.
+        refined_energy = _solve_action_energy(
+            energy_prime, angular_momentum_prime, potential, final_potential,
+            E_bracket=E_bracket,
+            energy_xtol=energy_xtol, energy_rtol=energy_rtol,
+            maxiter=maxiter, action_match_atol=action_match_atol,
+            action_match_rtol=action_match_rtol,
+            radial_action_kwargs=refined_kwargs,
+            max_bracket_expansions=max_bracket_expansions,
+            _target_action=target_action,
+            _refinement_attempt=True,
+        )
+        return restored_energy(refined_energy)
 
     # Inspect neighboring representable energies only after a failed check.
     # Their actions cannot by themselves certify the accuracy of potential(r).
@@ -1003,7 +1197,7 @@ def solve_initial_energy(
         except (FloatingPointError, RuntimeError, ValueError):
             continue
         if neighbor_valid:
-            return float(neighbor)
+            return restored_energy(float(neighbor))
 
     if target_action > 0.0 and action == 0.0:
         raise RuntimeError(
@@ -1011,10 +1205,266 @@ def solve_initial_energy(
             "collapsed to zero at the computed initial energy."
         )
     raise RuntimeError(
-        "Insufficient precision to conserve radial action at this float64 "
-        "energy or its immediate neighbors; action evaluations may also be "
-        "limited by potential(r) or turning-point resolution: "
+        "Radial-action conservation failed after a refined energy solve "
+        "and checks of neighboring float64 energies; potential, turning-point "
+        "and quadrature errors are not bounded by the quadrature estimate alone: "
+        f"E={energy:.17g}, L={angular_momentum_prime:.17g}, "
+        f"target_action={target_action:.17g}, "
         f"residual={action - target_action:.17g}, "
+        f"residual_before_quadrature_refinement={first_action - target_action:.17g}, "
         f"quadrature_error_estimate={quadrature_error:.17g}, "
         f"tolerance={tolerance:.17g}."
+    )
+
+
+
+def radial_action_final_kepler(
+    E_prime,
+    L_prime,
+    M_bh,
+    G=G,
+    *,
+    action_atol=0.0,
+    action_rtol=1e-12,
+):
+    """Return the normalized radial action in the final Kepler potential.
+
+    The subtraction of nearly equal angular momenta cannot recover digits
+    absent from the float inputs. Values above the circular angular momentum
+    are invalid, never silently converted into a circular orbit.
+    ``action_atol`` and ``action_rtol`` distinguish a tiny invalid excess
+    from a clearly invalid one for diagnostic purposes; they do not clip it.
+    """
+    energy = _finite_scalar(E_prime, "E_prime")
+    angular_momentum = _finite_scalar(L_prime, "L_prime")
+    mass = _finite_scalar(M_bh, "M_bh")
+    gravitational_constant = _finite_scalar(G, "G")
+    action_atol = _finite_scalar(action_atol, "action_atol")
+    action_rtol = _finite_scalar(action_rtol, "action_rtol")
+
+    if energy >= 0.0:
+        raise ValueError("E_prime must be negative for a bound Kepler orbit.")
+    if angular_momentum < 0.0:
+        raise ValueError("L_prime must be non-negative.")
+    if mass <= 0.0 or gravitational_constant <= 0.0:
+        raise ValueError("M_bh and G must be positive.")
+    if action_atol < 0.0 or action_rtol < 0.0:
+        raise ValueError("action tolerances must be non-negative.")
+
+    circular_angular_momentum = (
+        gravitational_constant * mass / np.sqrt(-2.0 * energy)
+    )
+    if not np.isfinite(circular_angular_momentum):
+        raise FloatingPointError(
+            "The circular Kepler angular momentum is not finite at float64 "
+            "precision."
+        )
+    scale = max(
+        circular_angular_momentum,
+        angular_momentum,
+        np.finfo(float).tiny,
+    )
+    tolerance = action_atol + action_rtol * scale
+    action = circular_angular_momentum - angular_momentum
+    if action < 0.0:
+        if -action <= tolerance:
+            raise FloatingPointError(
+                "L_prime exceeds the computed circular Kepler angular "
+                "momentum by an amount close to the input precision; "
+                "the orbit cannot be classified as circular."
+            )
+        raise ValueError(
+            "L_prime exceeds the angular momentum of the circular Kepler "
+            "orbit at E_prime."
+        )
+    return float(action)
+
+
+
+def solve_initial_energy(E_prime, L_prime, M_bh, potential, E_bracket=None, *,
+                         G=G, energy_xtol=1e-12, energy_rtol=1e-10, maxiter=100,
+                         action_match_atol=0.0, action_match_rtol=1e-7,
+                         radial_action_kwargs=None, max_bracket_expansions=2048):
+    """Conserve action with an analytic final Kepler action.
+
+    Initial orbits use stable central offsets when available. The final
+    potential is never integrated; only the initial action needs quadrature.
+    """
+    target = radial_action_final_kepler(E_prime, L_prime, M_bh, G=G)
+    return _solve_action_energy(
+        0.0, L_prime, potential, potential, E_bracket=E_bracket,
+        energy_xtol=energy_xtol, energy_rtol=energy_rtol, maxiter=maxiter,
+        action_match_atol=action_match_atol, action_match_rtol=action_match_rtol,
+        radial_action_kwargs=radial_action_kwargs,
+        max_bracket_expansions=max_bracket_expansions, _target_action=target,
+    )
+
+class InitialActionTable:
+    """Interpolate E_i(I_r, L), checking each query against the initial action.
+
+    The table is fixed for the entire halo-growth calculation. An interpolated
+    energy is checked directly, with up to two local corrections using the
+    table's inverse-action slope. Acceptance requires the same action
+    tolerance as ``solve_initial_energy``. Otherwise that solver is used with
+    the already-computed final action. No final-potential quadrature is used.
+    """
+
+    def __init__(self, potential, central_potential, log_scales, circularities,
+                 binding_logits):
+        self.potential = potential
+        self.binding_scale = -float(central_potential)
+        self.log_scales = np.asarray(log_scales, dtype=float)
+        self.circularities = np.asarray(circularities, dtype=float)
+        self.binding_logits = np.asarray(binding_logits, dtype=float)
+        if (not callable(potential) or not np.isfinite(self.binding_scale)
+                or self.binding_scale <= 0.0 or self.log_scales.ndim != 1
+                or self.circularities.ndim != 1 or len(self.log_scales) < 4
+                or len(self.circularities) < 4
+                or not np.all(np.isfinite(self.log_scales))
+                or not np.all(np.isfinite(self.circularities))
+                or self.circularities[0] != 0.0 or self.circularities[-1] != 1.0
+                or np.any(np.diff(self.log_scales) <= 0.0)
+                or np.any(np.diff(self.circularities) <= 0.0)
+                or self.binding_logits.shape != (
+                    len(self.log_scales), len(self.circularities)
+                ) or not np.all(np.isfinite(self.binding_logits))):
+            raise ValueError("invalid initial action table")
+        self._interpolator = RectBivariateSpline(
+            self.log_scales, self.circularities, self.binding_logits,
+        )
+        self.accepted = 0
+        self.corrected = 0
+        self.fallback = 0
+
+    def initial_energy(self, target_action, angular_momentum, *, options):
+        target_action = _finite_scalar(target_action, "target action")
+        angular_momentum = _finite_scalar(angular_momentum, "angular momentum")
+        if target_action < 0 or angular_momentum < 0 or target_action + angular_momentum <= 0:
+            raise ValueError("actions must be nonnegative with a positive sum")
+        allowed = {"E_bracket", "energy_xtol", "energy_rtol", "maxiter", "action_match_atol",
+                   "action_match_rtol", "radial_action_kwargs", "max_bracket_expansions"}
+        if options.keys() - allowed:
+            raise TypeError(f"unknown mapping options: {sorted(options.keys() - allowed)}")
+        _validate_solver_tolerances(options.get("energy_xtol", 1e-12),
+                                    options.get("energy_rtol", 1e-10), options.get("maxiter", 100))
+        for name in ("action_match_atol", "action_match_rtol"):
+            if _finite_scalar(options.get(name, 0.0 if name.endswith("atol") else 1e-7), name) < 0:
+                raise ValueError(f"{name} must be nonnegative")
+        action_kwargs = dict(options.get("radial_action_kwargs") or {})
+        if {"return_error", "_minimum_cache"} & action_kwargs.keys():
+            raise ValueError("radial_action_kwargs cannot override internal table checks")
+        expansions = options.get("max_bracket_expansions", 2048)
+        if type(expansions) is not int or expansions < 1:
+            raise ValueError("max_bracket_expansions must be positive")
+        total = target_action + angular_momentum
+        if not math.isfinite(total):
+            raise ValueError("action sum must be finite")
+        if total > 0.0:
+            log_scale = np.log(total)
+            circularity = angular_momentum / total
+            if self.log_scales[0] <= log_scale <= self.log_scales[-1] and options.get("E_bracket") is None:
+                logit_binding = self._interpolator.ev(log_scale, circularity).item()
+                binding = float(expit(logit_binding))
+                unbound_fraction = float(expit(-logit_binding))
+                candidate = -self.binding_scale * binding
+                orbit_potential = self.potential
+                centered = (callable(getattr(self.potential, "offset_from_center", None))
+                            and unbound_fraction < 0.5)
+                if centered:
+                    orbit_potential = _CenteredPotential(self.potential)
+                    candidate = self.binding_scale * unbound_fraction
+                # Along fixed L: d(log S)/dJ=1/S and d(L/S)/dJ=-eta/S.
+                slope = (self._interpolator.ev(log_scale, circularity, dx=1)
+                         - circularity * self._interpolator.ev(log_scale, circularity, dy=1)).item()
+                d_energy_d_action = -self.binding_scale * binding * unbound_fraction * slope / total
+                minimum_cache = {}
+                try:
+                    for correction in range(3):
+                        action, error = radial_action(
+                            candidate, angular_momentum, orbit_potential, return_error=True,
+                            _minimum_cache=minimum_cache, **action_kwargs,
+                        )
+                        tolerance = options.get("action_match_atol", 0.0) + (
+                            options.get("action_match_rtol", 1e-7)
+                            * max(abs(action), abs(target_action))
+                        )
+                        if (action > 0.0 or target_action == 0.0) and (
+                            abs(action - target_action) <= tolerance and error <= tolerance
+                        ):
+                            energy = fsum((-self.binding_scale, candidate)) if centered else candidate
+                            if not -self.binding_scale < energy < 0.0:
+                                break
+                            self.accepted += 1
+                            self.corrected += int(correction > 0)
+                            return energy
+                        if (not math.isfinite(d_energy_d_action) or d_energy_d_action <= 0
+                                or error > tolerance):
+                            break
+                        candidate -= (action - target_action) * d_energy_d_action
+                        if not (0.0 < candidate < self.binding_scale if centered else
+                                -self.binding_scale < candidate < 0.0):
+                            break
+                except (ArithmeticError, RuntimeError, ValueError):
+                    pass
+        self.fallback += 1
+        return _solve_action_energy(
+            0.0, angular_momentum, self.potential, self.potential,
+            _target_action=target_action, **options,
+        )
+
+    def map(self, energy_prime, angular_momentum, mass, *, G=G, options):
+        target = radial_action_final_kepler(energy_prime, angular_momentum, mass, G=G)
+        return self.initial_energy(target, angular_momentum, options=options)
+
+
+def build_initial_action_table(potential, central_potential, minimum_scale,
+                               maximum_scale, *, points_per_decade=6,
+                               circularity_points=25, map_kwargs=None,
+                               _energy_evaluator=None):
+    """Sample the fixed inverse initial-action surface over a finite domain."""
+    minimum_scale, maximum_scale = float(minimum_scale), float(maximum_scale)
+    if (not np.isfinite(minimum_scale) or not np.isfinite(maximum_scale)
+            or minimum_scale <= 0.0 or maximum_scale <= minimum_scale):
+        raise ValueError("initial action scales must be positive and increasing")
+    if type(points_per_decade) is not int or points_per_decade < 2:
+        raise ValueError("points_per_decade must be at least two")
+    if type(circularity_points) is not int or circularity_points < 4:
+        raise ValueError("circularity_points must be at least four")
+    if _energy_evaluator is not None and not callable(_energy_evaluator):
+        raise TypeError("initial energy evaluator must be callable")
+    options = dict(map_kwargs or {})
+    options.pop("initial_action_table", None)
+    logarithmic_span = math.log10(maximum_scale / minimum_scale)
+    scale_count = max(4, math.ceil(logarithmic_span * points_per_decade) + 1)
+    log_scales = np.linspace(math.log(minimum_scale), math.log(maximum_scale), scale_count)
+    circularities = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, circularity_points)))
+    binding_scale = -float(central_potential)
+    if not np.isfinite(binding_scale) or binding_scale <= 0.0:
+        raise ValueError("central_potential must be negative and finite")
+    targets = []
+    for log_scale in log_scales:
+        scale = math.exp(float(log_scale))
+        for circularity in circularities:
+            angular_momentum = scale * float(circularity)
+            target_action = scale - angular_momentum
+            targets.append((target_action, angular_momentum))
+    if _energy_evaluator is None:
+        energies = [
+            _solve_action_energy(
+                0.0, angular_momentum, potential, potential,
+                _target_action=target_action, **options,
+            )
+            for target_action, angular_momentum in targets
+        ]
+    else:
+        energies = _energy_evaluator(targets, options)
+    energies = np.asarray(energies, dtype=float)
+    if energies.shape != (len(targets),) or not np.all(np.isfinite(energies)):
+        raise ArithmeticError("initial action table returned invalid energies")
+    binding = -energies / binding_scale
+    if np.any(binding <= 0.0) or np.any(binding >= 1.0):
+        raise ArithmeticError("initial action table energy left the bound interval")
+    binding_logits = logit(binding).reshape(scale_count, circularity_points)
+    return InitialActionTable(
+        potential, central_potential, log_scales, circularities, binding_logits,
     )

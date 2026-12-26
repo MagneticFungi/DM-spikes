@@ -1,10 +1,12 @@
 """Importable factories for JSON profile jobs; all callables are built locally.
 
-These are initial densities, not replacements for Eddington inversion or the
-adiabatic map. Units are those of the scalar API (pc, Msun, km/s).
+Initial densities and exact initial systems use pc, Msun and km/s. The
+adiabatic action map remains numerical.
 """
 
 import math
+
+from scipy.special import betaln
 
 from .constants import G
 
@@ -28,7 +30,96 @@ def power_law(*, rho0, r0, gamma):
 
     density.prime = lambda r: -gamma * density(r) / r
     density.second = lambda r: gamma * (gamma + 1) * density(r) / r / r
+    density.power_law_parameters = (rho0, r0, gamma)
     return density
+
+
+class PowerLawPotential:
+    """Exact infinite power-law potential for 0 < gamma < 2, Phi(0)=0.
+
+    The zero is shared with power_law_df. The final Poisson halo may use
+    Phi(r_ref)=0: initial and final orbit energies each use their own potential.
+    """
+
+    radial_center_allowed = True
+    central_potential = 0.0
+
+    def __init__(self, *, rho0, r0, gamma, G=G):
+        self.rho0 = _positive(rho0, "rho0")
+        self.r0 = _positive(r0, "r0")
+        self.gamma = _positive(gamma, "gamma")
+        self.gravity = _positive(G, "G")
+        if self.gamma >= 2.0:
+            raise ValueError("exact power-law initial system requires 0 < gamma < 2")
+        self.exponent = 2.0 - self.gamma
+        self.phi0 = _positive(
+            4.0 * math.pi * self.gravity * self.rho0 * self.r0**2
+            / ((3.0 - self.gamma) * self.exponent), "phi0",
+        )
+
+    def __call__(self, radius):
+        return self.phi0 * (_positive(radius, "radius") / self.r0)**self.exponent
+
+    def offset_from_center(self, radius):
+        return self(radius)
+
+    def prime(self, radius):
+        return self.exponent * self(radius) / radius
+
+    def second(self, radius):
+        return (self.exponent - 1.0) * self.prime(radius) / radius
+
+    def circular_log_radius(self, angular_momentum):
+        """Analytic r_c=[L**2/(a*A)]**(1/(a+2)), evaluated in logarithms."""
+        momentum = _positive(angular_momentum, "angular_momentum")
+        log_r0 = math.log(self.r0)
+        return log_r0 + (2.0 * (math.log(momentum) - log_r0)
+                         - math.log(self.exponent) - math.log(self.phi0)) / (self.exponent + 2.0)
+
+    def log_circular_momentum_squared(self, log_radius):
+        return (math.log(self.exponent) + math.log(self.phi0)
+                + self.exponent * (float(log_radius) - math.log(self.r0)) + 2.0 * float(log_radius))
+
+
+def power_law_df(*, rho0, r0, gamma, G=G):
+    """Exact isotropic DF with Phi(0)=0, in Msun pc^-3 (km/s)^-3.
+
+    beta=3/2+gamma/(2-gamma), phi0=Phi(r0), and for E>0:
+    f(E)=rho0/(2*pi*phi0)**(3/2) * Gamma(beta)/Gamma(beta-3/2)
+         * (phi0/E)**beta.
+    """
+    potential = PowerLawPotential(rho0=rho0, r0=r0, gamma=gamma, G=G)
+    p = potential.gamma / potential.exponent
+    beta = p + 1.5
+    log_phi0 = math.log(potential.phi0)
+    log_normalization = (math.log(potential.rho0) - 1.5 * log_phi0
+                         - math.log(4.0 * math.pi * math.sqrt(2.0))
+                         - float(betaln(p, 1.5)))
+
+    def log_value(energy):
+        energy = float(energy)
+        if not math.isfinite(energy):
+            raise ValueError("energy must be finite")
+        if energy <= 0.0:
+            return -math.inf
+        return log_normalization - beta * (math.log(energy) - log_phi0)
+
+    def distribution(energy):
+        energy = float(energy)
+        logarithm = log_value(energy)
+        if logarithm == -math.inf:
+            return 0.0
+        try:
+            value = math.exp(logarithm)
+        except OverflowError as exc:
+            raise ArithmeticError(f"power-law DF exceeds float64 at E={energy:g}") from exc
+        if not math.isfinite(value) or value == 0.0:
+            raise ArithmeticError(f"power-law DF is outside the positive float64 range at E={energy:g}")
+        return value
+
+    distribution.log_value = log_value
+    distribution.power_law_potential = potential
+    return distribution
 
 
 def nfw(*, rho_s, r_s):

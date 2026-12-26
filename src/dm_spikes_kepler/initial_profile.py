@@ -87,7 +87,10 @@ class _InitialPotential:
             try:
                 value, error = quad(integrand, a, b, epsabs=0.0, epsrel=_QUAD_RTOL, limit=200)
             except IntegrationWarning as exc:
-                raise ArithmeticError(f"{name} did not converge") from exc
+                raise ArithmeticError(
+                    f"{name} did not converge on integration coordinates "
+                    f"[{a:.17g}, {b:.17g}]: {exc}"
+                ) from exc
         if not (math.isfinite(value) and math.isfinite(error)):
             raise ArithmeticError(f"{name} returned a non-finite value or error estimate")
         if error > 1e-7 * abs(value):
@@ -175,10 +178,15 @@ class _InitialPotential:
         else:
             index = bisect_left(self._mass_anchor_radii, radius)
             if index and radius / self._mass_anchor_radii[index - 1] <= math.exp(4.0):
+                anchor = self._mass_anchor_radii[index - 1]
                 result = self._mass_anchor_values[index - 1]
-                result += 4.0 * math.pi * self._log_mass_moment(
-                    self._mass_anchor_radii[index - 1], radius
-                )
+                # Log-radius endpoints can differ by only a few ulps during
+                # a turning-point solve. Integrate that short interval on
+                # [0, 1] to retain its width and avoid QUADPACK roundoff.
+                moment = (self._local_moment(anchor, radius, 2)
+                          if radius / anchor <= 2.0 else
+                          self._log_mass_moment(anchor, radius))
+                result += 4.0 * math.pi * moment
             else:
                 result = self._mass_direct(radius)
         if not math.isfinite(result) or result < 0.0:

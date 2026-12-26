@@ -4,9 +4,12 @@ from .adiabatic_map import (
     radial_action,
     radial_action_final_kepler,
     solve_initial_energy,
+    InitialActionTable,
+    build_initial_action_table,
 )
 from .annihilations import rho_spike
-from .eddington import make_eddington_df
+from .eddington import make_eddington_df, tabulate_eddington_df, TabulatedEddingtonDF
+from .density_models import NFWPotential, HernquistPotential
 from .final_profile import (
     make_final_distribution,
     make_final_profile,
@@ -44,6 +47,12 @@ __all__ = [
     "radial_action_final_kepler",
     "solve_initial_energy",
     "make_eddington_df",
+    "tabulate_eddington_df",
+    "TabulatedEddingtonDF",
+    "InitialActionTable",
+    "build_initial_action_table",
+    "NFWPotential",
+    "HernquistPotential",
     "make_initial_potential",
     "rho_spike",
     "core_radius",

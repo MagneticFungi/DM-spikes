@@ -1,4 +1,9 @@
-"""Compute three power-law and one NFW self-consistent profile in sequence."""
+"""Compute three power-law and one NFW self-consistent profile in sequence.
+
+Report radial/iteration progress and save each completed iteration. Built-in
+power laws with 0 < gamma < 2 use an exact initial potential and DF, plus a
+reusable inverse-action table with direct action checks on every query.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +12,7 @@ from datetime import datetime
 import json
 import math
 from pathlib import Path
+import time
 
 import numpy as np
 
@@ -46,6 +52,7 @@ def _specifications(mass, nfw_scale, count, rtol, max_iterations):
             "density": {"factory": "dm_spikes.density_models:power_law",
                         "parameters": {"rho0": rho0, "r0": float(D), "gamma": gamma}},
             "boundary": "confining", "r_ref": float(D),
+            "tabulation": {"initial_action": True, "action_circularity_points": 129},
             "solver": {"rtol": rtol, "max_iterations": max_iterations},
         })
     x = D / nfw_scale
@@ -61,6 +68,34 @@ def _specifications(mass, nfw_scale, count, rtol, max_iterations):
     return configs
 
 
+def _save_iteration(destination, state, config, elapsed_seconds):
+    """Save a complete iteration atomically, including convergence and timings."""
+    record = state.history[-1]
+    path = destination / f"{config['id']}_iter_{record['iteration']:03d}.npz"
+    temporary = path.with_name(path.name + ".part")
+    created = False
+    try:
+        with temporary.open("xb") as stream:
+            created = True
+            np.savez_compressed(
+                stream, radii=state.radii, rho_prime=state.density,
+                iteration=record["iteration"], converged=state.converged,
+                max_relative_density_change=record["max_relative_density_change"],
+                elapsed_seconds=elapsed_seconds,
+                config_json=json.dumps(config, allow_nan=False),
+                history_json=json.dumps(state.history, allow_nan=False),
+                diagnostics_json=json.dumps(state.diagnostics, allow_nan=False),
+                radius_unit="pc", density_unit="Msun/pc^3",
+            )
+        if path.exists():
+            raise FileExistsError(path)
+        temporary.replace(path)
+    finally:
+        if created:
+            temporary.unlink(missing_ok=True)
+    return path
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--m-bh", type=_positive_float, default=4e6)
@@ -72,6 +107,8 @@ def main(argv=None):
                         help="CPU processes for each profile's radial grid")
     parser.add_argument("--block-size", type=_positive_int, default=1)
     parser.add_argument("--inner-threads", type=_positive_int, default=1)
+    parser.add_argument("--progress-interval", type=_positive_float, default=10.0,
+                        help="seconds between reports while waiting for radial workers")
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args(argv)
     if args.radii_count < 3:
@@ -82,15 +119,33 @@ def main(argv=None):
     destination.mkdir(parents=True, exist_ok=False)
     for config in _specifications(args.m_bh, args.nfw_rs, args.radii_count,
                                   args.rtol, args.max_iterations):
+        started = time.perf_counter()
+        print(f"Calculando {config['id']}: {args.radii_count} radios, "
+              f"procesos={args.workers or 1}, M_bh={config['M_bh']:g} Msun; "
+              f"r=[{config['radii'][0]:.8g}, {config['radii'][-1]:.8g}] pc", flush=True)
+        print("Los tiempos de cuadratura Poisson dentro del mapa/DF estan incluidos "
+              "en esos tiempos. Los tiempos de workers se suman.", flush=True)
+
+        def on_iteration(state):
+            saved = _save_iteration(destination, state, config, time.perf_counter() - started)
+            print(f"Iteracion {state.history[-1]['iteration']}: guardada en {saved}", flush=True)
+
         result = run_profile(config, max_workers=args.workers,
                              block_size=args.block_size,
-                             inner_threads=args.inner_threads)
+                             inner_threads=args.inner_threads,
+                             on_progress=lambda message: print(message, flush=True),
+                             on_iteration=on_iteration, diagnostics=True,
+                             progress_interval=args.progress_interval)
         path = destination / f"{config['id']}.npz"
         np.savez_compressed(
             path, radii=result["radii"], rho_prime=result["rho_prime"],
             potential=result["self_consistent"]["potential_grid"],
             config_json=json.dumps(config),
             history_json=json.dumps(result["self_consistent"]["history"]),
+            diagnostics_json=json.dumps(result["self_consistent"]["diagnostics"], allow_nan=False),
+            initial_system_json=json.dumps(result["self_consistent"]["initial_system"], allow_nan=False),
+            execution_json=json.dumps(result["execution"], allow_nan=False),
+            converged=result["self_consistent"]["converged"],
             radius_unit="pc", density_unit="Msun/pc^3",
         )
         print(f"{config['id']}: {path}", flush=True)

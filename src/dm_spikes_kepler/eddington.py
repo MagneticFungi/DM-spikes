@@ -16,12 +16,114 @@ from collections.abc import Callable
 
 import numpy as np
 from scipy.integrate import IntegrationWarning, quad
+from scipy.interpolate import PchipInterpolator
+from scipy.special import expit
 from scipy.optimize import brentq
 
 
 _LOG_MIN = math.log(np.finfo(float).tiny) + 0.02
 _LOG_MAX = math.log(np.finfo(float).max) - 0.02
 _COEFFICIENT = 1.0 / (math.sqrt(8.0) * math.pi**2)
+
+
+class TabulatedEddingtonDF:
+    """Interpolate a fixed finite-escape DF; use the direct DF beyond the table."""
+
+    def __init__(self, central_potential, logit_nodes, log_values, direct,
+                 max_validation_error=0.0):
+        self.binding_scale = -float(central_potential)
+        self.logit_nodes = np.asarray(logit_nodes, dtype=float)
+        self.log_values = np.asarray(log_values, dtype=float)
+        if (not math.isfinite(self.binding_scale) or self.binding_scale <= 0.0
+                or self.logit_nodes.ndim != 1 or len(self.logit_nodes) < 3
+                or not np.all(np.isfinite(self.logit_nodes))
+                or np.any(np.diff(self.logit_nodes) <= 0.0)
+                or not np.all(np.isfinite(self.log_values))
+                or self.log_values.shape != self.logit_nodes.shape
+                or not callable(direct)):
+            raise ValueError("invalid finite-escape DF table")
+        self.direct = direct
+        self.max_validation_error = float(max_validation_error)
+        self._interpolator = PchipInterpolator(self.logit_nodes, self.log_values)
+        self.accepted = 0
+        self.fallback = 0
+
+    def __call__(self, energy):
+        energy = float(energy)
+        if not math.isfinite(energy):
+            raise ValueError("energy must be finite")
+        binding = -energy / self.binding_scale
+        if not 0.0 < binding < 1.0:
+            self.fallback += 1
+            return self.direct(energy)
+        coordinate = math.log(binding) - math.log1p(-binding)
+        if not self.logit_nodes[0] <= coordinate <= self.logit_nodes[-1]:
+            self.fallback += 1
+            return self.direct(energy)
+        self.accepted += 1
+        return math.exp(float(self._interpolator(coordinate)))
+
+
+def tabulate_eddington_df(direct, central_potential, *, rtol=1e-6,
+                          max_points=2049, logit_range=20.0,
+                          _sample_evaluator=None):
+    """Build a midpoint-validated log-DF table for a fixed initial halo.
+
+    Interpolation is checked at every cell midpoint. This is a local error
+    diagnostic, not a global proof; callers can compare further direct samples.
+    """
+    if not callable(direct):
+        raise TypeError("direct DF must be callable")
+    if _sample_evaluator is not None and not callable(_sample_evaluator):
+        raise TypeError("DF sample evaluator must be callable")
+    if not math.isfinite(rtol) or not 0.0 < rtol < 0.01:
+        raise ValueError("rtol must lie between zero and 0.01")
+    if type(max_points) is not int or max_points < 33:
+        raise ValueError("max_points must be at least 33")
+    if not math.isfinite(logit_range) or not 0.0 < logit_range <= 30.0:
+        raise ValueError("logit_range must lie between zero and 30")
+    scale = -float(central_potential)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError("central_potential must be negative and finite")
+
+    samples = {}
+
+    def log_samples(coordinates):
+        # Refinement remains in the parent; only independent direct DF
+        # evaluations are dispatched. Reuse nodes from earlier rounds.
+        missing = list(dict.fromkeys(
+            float(coordinate) for coordinate in coordinates
+            if float(coordinate) not in samples
+        ))
+        if missing:
+            energies = [-scale * float(expit(coordinate)) for coordinate in missing]
+            values = np.asarray(
+                [direct(energy) for energy in energies] if _sample_evaluator is None
+                else _sample_evaluator(energies), dtype=float,
+            )
+            if (values.shape != (len(missing),) or not np.all(np.isfinite(values))
+                    or np.any(values <= 0.0)):
+                raise ArithmeticError("initial DF must be positive and finite on the table")
+            samples.update((coordinate, math.log(float(value)))
+                           for coordinate, value in zip(missing, values))
+        return np.array([samples[float(coordinate)] for coordinate in coordinates])
+
+    nodes = np.linspace(-logit_range, logit_range, 33)
+    values = log_samples(nodes)
+    while True:
+        interpolator = PchipInterpolator(nodes, values)
+        midpoints = 0.5 * (nodes[:-1] + nodes[1:])
+        midpoint_values = log_samples(midpoints)
+        errors = np.abs(np.expm1(np.asarray(interpolator(midpoints)) - midpoint_values))
+        refine = errors > rtol
+        if not np.any(refine):
+            return TabulatedEddingtonDF(
+                central_potential, nodes, values, direct, float(np.max(errors)),
+            )
+        if len(nodes) + int(np.count_nonzero(refine)) > max_points:
+            raise ArithmeticError("initial DF table did not meet its interpolation tolerance")
+        nodes = np.sort(np.r_[nodes, midpoints[refine]])
+        values = log_samples(nodes)
 
 
 def make_eddington_df(
@@ -155,7 +257,7 @@ def make_eddington_df(
             second = math.fsum((rho_rr, -correction)) / denominator
             phi_x = radius * phi_r
             if not (math.isfinite(second) and math.isfinite(phi_x) and phi_x > 0.0):
-                raise ArithmeticError(f"d²rho/dphi² is not resolved at r={radius:g}")
+                raise ArithmeticError(f"dÃ‚Â²rho/dphiÃ‚Â² is not resolved at r={radius:g}")
             return second, phi_x
 
         def quantities(step: float) -> tuple[float, float, float]:
@@ -191,16 +293,17 @@ def make_eddington_df(
         phi_x, numerator, _ = coarse
         second = numerator / phi_x**3
         if not math.isfinite(second):
-            raise ArithmeticError(f"d²rho/dphi² is non-finite at r={radius:g}")
+            raise ArithmeticError(f"dÃ‚Â²rho/dphiÃ‚Â² is non-finite at r={radius:g}")
         return second, phi_x
 
-    def radius_at_energy(energy: float) -> float:
-        residual = phi_at_one - energy
+    def radius_at_energy(energy: float, root_potential) -> float:
+        root_at_one = scalar(root_potential, 1.0, "potential")
+        residual = root_at_one - energy
         if residual == 0.0:
             return 1.0
         direction = -1.0 if residual > 0.0 else 1.0
         previous_x = 0.0
-        previous_phi = phi_at_one
+        previous_phi = root_at_one
         flat_steps = 0
         for index in range(1, 1025):
             x = direction * index * math.log(2.0)
@@ -211,11 +314,11 @@ def make_eddington_df(
                         "provide central_potential to classify an out-of-domain energy"
                     )
                 raise ArithmeticError("could not locate phi(r)=E before the float64 radius limit")
-            current_phi = scalar(potential, math.exp(x), "potential")
+            current_phi = scalar(root_potential, math.exp(x), "potential")
             current_residual = current_phi - energy
             if current_residual == 0.0:
                 if direction < 0.0 and x - math.log(2.0) > _LOG_MIN:
-                    inward_phi = scalar(potential, math.exp(x - math.log(2.0)), "potential")
+                    inward_phi = scalar(root_potential, math.exp(x - math.log(2.0)), "potential")
                     if inward_phi == energy:
                         raise ArithmeticError(
                             "phi(r)=E is unresolved on a central potential plateau at float64 precision"
@@ -224,7 +327,7 @@ def make_eddington_df(
             if (current_residual > 0.0) != (residual > 0.0):
                 a, b = sorted((previous_x, x))
                 root = brentq(
-                    lambda log_r: scalar(potential, math.exp(log_r), "potential") - energy,
+                    lambda log_r: scalar(root_potential, math.exp(log_r), "potential") - energy,
                     a, b, xtol=5e-15, rtol=4 * np.finfo(float).eps,
                 )
                 return math.exp(root)
@@ -248,15 +351,22 @@ def make_eddington_df(
             return 0.0
         if central_potential is not None and energy <= central_potential:
             return 0.0
-        radius_e = radius_at_energy(energy)
+        # Keep tiny central energy increments out of a large additive offset.
+        root_potential, root_energy = potential, energy
+        offset = getattr(potential, "offset_from_center", None)
+        if callable(offset):
+            reduced = math.fsum((energy, -float(potential.central_potential)))
+            if abs(reduced) < abs(energy):
+                root_potential, root_energy = offset, reduced
+        radius_e = radius_at_energy(root_energy, root_potential)
         log_radius_e = math.log(radius_e)
         max_x = _LOG_MAX - log_radius_e - 0.01
         if max_x <= 0.0:
             raise ArithmeticError("insufficient float64 radius range above phi(r)=E")
         at_root = second_density_in_potential(radius_e)
-        root_phi = scalar(potential, radius_e, "potential")
-        root_roundoff = np.finfo(float).eps * max(abs(root_phi), abs(energy), np.finfo(float).tiny)
-        if max(root_roundoff, abs(root_phi - energy)) > 1e-5 * at_root[1]:
+        root_phi = scalar(root_potential, radius_e, "potential")
+        root_roundoff = np.finfo(float).eps * max(abs(root_phi), abs(root_energy), np.finfo(float).tiny)
+        if max(root_roundoff, abs(root_phi - root_energy)) > 1e-5 * at_root[1]:
             raise ArithmeticError(
                 "energy and the inner root are not resolved relative to the local potential slope"
             )
@@ -305,16 +415,16 @@ def make_eddington_df(
                 raise ArithmeticError("local potential increment is not resolved")
             return gap
 
-        # With log(r/r_E) = t², the 1/sqrt(phi(r)-E) endpoint singularity
+        # With log(r/r_E) = tÃ‚Â², the 1/sqrt(phi(r)-E) endpoint singularity
         # becomes finite without evaluating potential at r=0 or r=infinity.
         def integrand(t: float) -> float:
             if t == 0.0:
                 return 2.0 * math.sqrt(at_root[1]) * at_root[0]
             delta_log_radius = t * t
             radius = math.exp(log_radius_e + delta_log_radius)
-            phi_at_radius = scalar(potential, radius, "potential")
-            direct_gap = phi_at_radius - energy
-            scale = max(abs(phi_at_radius), abs(energy), np.finfo(float).tiny)
+            phi_at_radius = scalar(root_potential, radius, "potential")
+            direct_gap = phi_at_radius - root_energy
+            scale = max(abs(phi_at_radius), abs(root_energy), np.finfo(float).tiny)
             if direct_gap < -1e-10 * scale:
                 raise ArithmeticError(
                     "potential(r)-E is negative beyond roundoff above its turning radius"
@@ -380,4 +490,4 @@ def make_eddington_df(
     return distribution
 
 
-__all__ = ["make_eddington_df"]
+__all__ = ["make_eddington_df", "TabulatedEddingtonDF", "tabulate_eddington_df"]

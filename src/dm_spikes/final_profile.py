@@ -9,6 +9,7 @@ potential changes.
 from __future__ import annotations
 
 import math
+import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,6 +24,10 @@ from .adiabatic_map import solve_initial_energy
 from .constants import C_LIGHT, G
 from .eddington import make_eddington_df
 from .initial_profile import make_initial_potential
+from .density_models import PowerLawPotential
+from .power_law_density import PowerLawDensityIntegral
+from .poisson_moments import PowerLawMomentPotential
+from ._diagnostics import difference, evaluate_radius, radius_message, timed_call, totals
 
 
 class _DensityQuadratureError(ArithmeticError):
@@ -68,17 +73,22 @@ def make_final_distribution(
     final_potential: Callable[[float], float],
     *,
     map_kwargs: dict | None = None,
+    diagnostics: dict | None = None,
 ) -> Callable[[float, float], float]:
     """Return the final DF by conserving radial action and L."""
     if not all(callable(fn) for fn in (initial_df, initial_potential, final_potential)):
         raise TypeError("the distribution and both potentials must be callable")
+    if diagnostics is not None and not isinstance(diagnostics, dict):
+        raise TypeError("diagnostics must be a dictionary or None")
     options = dict(map_kwargs or {})
     action_table = options.pop("initial_action_table", None)
+    if action_table is not None and action_table.potential is not initial_potential:
+        raise ValueError("initial_action_table must use the supplied initial_potential")
     if set(options) & {"E_prime", "L_prime", "potential", "final_potential",
                        "_target_action"}:
         raise ValueError("map_kwargs cannot replace the mapping inputs")
 
-    def distribution(energy: float, angular_momentum: float) -> float:
+    def initial_energy_at(energy: float, angular_momentum: float) -> float:
         angular_momentum = float(angular_momentum)
         if not math.isfinite(angular_momentum) or angular_momentum < 0.0:
             raise ValueError("angular momentum must be nonnegative and finite")
@@ -86,19 +96,40 @@ def make_final_distribution(
         if final_potential is initial_potential:
             initial_energy = energy
         elif action_table is None:
-            initial_energy = solve_initial_energy(
+            initial_energy = timed_call(diagnostics, "map", solve_initial_energy,
                 energy, angular_momentum, initial_potential, final_potential,
                 **options,
             )
         else:
-            initial_energy = action_table.map(
-                energy, angular_momentum, final_potential, options=options,
-            )
-        value = float(initial_df(initial_energy))
+            accepted, fallback = action_table.accepted, action_table.fallback
+            try:
+                initial_energy = timed_call(diagnostics, "map", action_table.map,
+                    energy, angular_momentum, final_potential, options=options,
+                )
+            finally:
+                if diagnostics is not None:
+                    for name, increment in (("accepted", action_table.accepted - accepted),
+                                            ("fallback", action_table.fallback - fallback)):
+                        key = "action_table_" + name
+                        diagnostics[key] = diagnostics.get(key, 0) + increment
+        return initial_energy
+
+    def distribution(energy: float, angular_momentum: float) -> float:
+        initial_energy = initial_energy_at(energy, angular_momentum)
+        value = float(timed_call(diagnostics, "df", initial_df, initial_energy))
         if not math.isfinite(value) or value < 0.0:
             raise ArithmeticError("mapped distribution must be finite and nonnegative")
         return value
 
+    distribution.initial_energy = initial_energy_at
+    if callable(getattr(initial_df, "log_value", None)):
+        def log_value(energy, angular_momentum):
+            return timed_call(diagnostics, "df", initial_df.log_value,
+                              initial_energy_at(energy, angular_momentum))
+        distribution.log_value = log_value
+    distribution.power_law_density = _power_law_density_integrator(
+        initial_df, initial_potential, final_potential, initial_energy_at, diagnostics,
+    )
     return distribution
 
 
@@ -120,8 +151,10 @@ def rho_prime_at_r(
 
     For ``finite_escape``, the energy interval is
     [Phi(r) + L_c²/(2r²), 0] when capture is enabled. For
-    ``confining``, it extends to infinity and is integrated in growing panels
-    until the observed tail is negligible. That tail check is a numerical
+    ``confining``, it extends to infinity. Recognized exact power-law systems
+    use a scaled finite integral and a potential-bounded analytic tail.
+    Generic distributions use growing panels until their observed tail is
+    negligible. That generic tail check is a numerical
     diagnostic, not a proof about an arbitrary DF at remote energies. The
     angular integral and finite-escape energy integral use successive Gauss
     rules. For capture, the allowed domain starts at L_c and the velocity
@@ -171,6 +204,10 @@ def rho_prime_at_r(
     energy_min = math.fsum((phi, 0.5 * capture_speed**2))
     if boundary == "finite_escape" and energy_min >= 0.0:
         return 0.0
+    specialized = getattr(f_prime, "power_law_density", None)
+    if boundary == "confining" and specialized is not None:
+        return specialized(radius, phi, capture_l, epsabs=epsabs, epsrel=epsrel,
+                           limit=limit, energy_scale=energy_scale)
     finite_span = ((-energy_min / scale)
                    if boundary == "finite_escape" else None)
 
@@ -353,11 +390,13 @@ def make_final_profile(
     limit: int = 100,
     map_kwargs: dict | None = None,
     capture_angular_momentum: float | None = None,
+    diagnostics: dict | None = None,
 ) -> Callable[[float], float]:
     """Return the density implied by action mapping in a final potential."""
     capture_l = _capture_threshold(final_potential, capture_angular_momentum)
     distribution = make_final_distribution(
         initial_df, initial_potential, final_potential, map_kwargs=map_kwargs,
+        diagnostics=diagnostics,
     )
 
     def final_density(radius: float) -> float:
@@ -384,6 +423,15 @@ class _TotalPotential:
         if not math.isfinite(light) or light <= 0.0:
             raise ValueError("clight must be positive and finite")
         self.capture_angular_momentum = 4.0 * self.gm / light
+        # Only declared nonnegative spherical mass models expose this hook.
+        # A generic callable (even one with prime) retains minimization.
+        if callable(getattr(halo, "log_circular_momentum_squared", None)):
+            self.log_circular_momentum_squared = self._log_circular_momentum_squared
+
+    def _log_circular_momentum_squared(self, log_radius):
+        halo = self.halo.log_circular_momentum_squared(log_radius)
+        central = math.log(self.gm) + log_radius if self.gm else -math.inf
+        return float(np.logaddexp(halo, central))
 
     def __call__(self, radius):
         return math.fsum((self.halo(radius), -self.gm / radius))
@@ -471,6 +519,15 @@ class _InnerContinuedPotential:
                 and math.isfinite(self.initial_boundary_value)):
             raise ArithmeticError("inner potential boundary is non-finite")
         self.radial_center_allowed = getattr(direct, "radial_center_allowed", False)
+        if (callable(getattr(direct, "log_circular_momentum_squared", None))
+                and callable(getattr(initial, "log_circular_momentum_squared", None))):
+            self.log_circular_momentum_squared = self._log_circular_momentum_squared
+
+    def _log_circular_momentum_squared(self, log_radius):
+        if log_radius >= math.log(self.inner_radius):
+            return self.direct.log_circular_momentum_squared(log_radius)
+        return (math.log(self.inner_scale) + self.initial.log_circular_momentum_squared(log_radius)
+                if self.inner_scale else -math.inf)
 
     def __call__(self, radius):
         radius = float(radius)
@@ -505,6 +562,61 @@ class _InnerContinuedPotential:
         return self.inner_scale * self.initial.second(radius) if self.inner_scale else 0.0
 
 
+def _power_law_density_integrator(initial_df, initial, final, energy_map, diagnostics):
+    """Enable the tail comparison only for known, globally represented models.
+
+    Arbitrary user callables retain the generic density integral. Matching a
+    few samples is insufficient to infer an infinite power-law continuation.
+    """
+    declared = getattr(initial_df, "power_law_potential", None)
+    if not isinstance(initial, PowerLawPotential) or not isinstance(declared, PowerLawPotential):
+        return None
+    fields = ("rho0", "r0", "gamma", "gravity")
+    if any(getattr(initial, name) != getattr(declared, name) for name in fields):
+        return None
+    halo = final.halo if isinstance(final, _TotalPotential) else final
+    central_gm = final.gm if isinstance(final, _TotalPotential) else 0.0
+    if not math.isfinite(central_gm) or central_gm < 0.0:
+        return None
+    if isinstance(halo, PowerLawPotential):
+        if halo.gamma != initial.gamma:
+            return None
+        scale = (halo.phi0 / initial.phi0) * (initial.r0 / halo.r0)**initial.exponent
+        offset, bound = 0.0, central_gm
+    elif isinstance(halo, PowerLawMomentPotential):
+        if halo.initial is not initial or halo.outer_scale <= 0.0:
+            return None
+        scale, offset = halo.outer_scale, halo.outer_offset
+        bound = central_gm + halo.tail_mass_bound
+    elif isinstance(halo, _InnerContinuedPotential):
+        direct = halo.direct
+        represented = getattr(direct, "_density", None)
+        if (not isinstance(represented, _RadialDensity)
+                or getattr(direct, "_boundary", None) != "confining"
+                or getattr(direct, "_G", None) != initial.gravity
+                or halo.initial is not initial
+                or getattr(represented.original, "power_law_parameters", None)
+                != (initial.rho0, initial.r0, initial.gamma)):
+            return None
+        scale = represented.outer_scale
+        if scale <= 0.0:
+            return None
+        radius = float(represented.radii[-1])
+        initial_mass = initial.exponent * initial(radius) * radius / initial.gravity
+        halo_mass = direct._mass(radius)
+        delta_mass = halo_mass - scale * initial_mass
+        offset = math.fsum((halo(radius), -scale * initial(radius),
+                            initial.gravity * delta_mass / radius))
+        # The signed density difference is compactly supported inside R.
+        # Its total variation is at most M_h(R)+C*M_i(R). The potential of
+        # each absolute mass element is bounded by G*dm/r, also inside R.
+        bound = central_gm + initial.gravity * (halo_mass + scale * initial_mass)
+    else:
+        return None
+    return PowerLawDensityIntegral(initial, energy_map, outer_scale=scale,
+                                   offset=offset, mass_bound=bound, diagnostics=diagnostics)
+
+
 @dataclass
 class SelfConsistentResult:
     """Density/DF use density_potential; potential is its next Poisson update."""
@@ -517,6 +629,7 @@ class SelfConsistentResult:
     converged: bool
     history: list[dict]
     density_potential: Callable[[float], float] | None = None
+    diagnostics: dict | None = None
 
 
 class SelfConsistentConvergenceError(RuntimeError):
@@ -532,10 +645,11 @@ class SelfConsistentConvergenceError(RuntimeError):
 
 
 def _initial_state(initial_density, boundary, r_ref, gravity,
-                   initial_potential=None, initial_df=None, eddington_kwargs=None):
+                   initial_potential=None, initial_df=None, eddington_kwargs=None,
+                   diagnostics=None):
     """Build the fixed initial potential and DF shared by each iteration."""
     phi_initial = initial_potential if initial_potential is not None else make_initial_potential(
-        initial_density, boundary, G=gravity, r_ref=r_ref,
+        initial_density, boundary, G=gravity, r_ref=r_ref, diagnostics=diagnostics,
     )
     if not callable(phi_initial) or not callable(getattr(phi_initial, "prime", None)):
         raise TypeError("initial potential must expose its radial derivative")
@@ -576,8 +690,12 @@ def solve_self_consistent(
     max_iterations=100,
     iteration_callback=None,
     return_on_max_iterations=False,
+    power_law_moments=True,
+    potential_rtol=1e-9,
     _potential_tabulator=None,
     _density_evaluator=None,
+    diagnostics: dict | None = None,
+    progress_callback=None,
 ):
     """Iterate the appendix-A action map, density integral and halo Poisson solve.
 
@@ -587,11 +705,21 @@ def solve_self_consistent(
     interpolation tables accelerate evaluations while checking action residuals.
     The finite grid represents the correction to the initial density;
     its inner and outer continuations are documented by ``_RadialDensity``.
+    Recognized confining power laws use cumulative halo moments and a
+    validated cubic potential, built once per update
+    (``potential_rtol=1e-9``). Queries require no Poisson quadrature. Set
+    ``power_law_moments=False`` to compare with direct Poisson quadrature.
     Vary the radial domain to assess their effect on the result. An optional
     ``iteration_callback`` receives the complete trial result after each
     Poisson update, before the convergence check. By default, exhausting the
     iteration limit raises; ``return_on_max_iterations=True`` returns the last
     state with ``converged=False`` instead.
+
+    ``diagnostics`` optionally accumulates map/DF/Poisson counters. Result
+    diagnostics retain per-radius records and iteration totals. Worker
+    elapsed times are summed; Poisson time spent inside a map or DF call
+    is included in that call's time and must not be added to it again.
+    ``progress_callback`` receives readable progress messages.
     """
     if not callable(initial_density):
         raise TypeError("initial_density must be callable")
@@ -614,8 +742,17 @@ def solve_self_consistent(
         raise TypeError("iteration_callback must be callable")
     if type(return_on_max_iterations) is not bool:
         raise TypeError("return_on_max_iterations must be boolean")
+    if type(power_law_moments) is not bool:
+        raise TypeError("power_law_moments must be boolean")
+    if not math.isfinite(potential_rtol) or not 2e-13 < potential_rtol < 0.01:
+        raise ValueError("potential_rtol must lie between 2e-13 and 0.01")
     if _potential_tabulator is not None and not callable(_potential_tabulator):
         raise TypeError("_potential_tabulator must be callable")
+    if diagnostics is not None and not isinstance(diagnostics, dict):
+        raise TypeError("diagnostics must be a dictionary or None")
+    if progress_callback is not None and not callable(progress_callback):
+        raise TypeError("progress_callback must be callable or None")
+    report = progress_callback if progress_callback is not None else lambda message: None
     previous = np.array([float(initial_density(float(r))) for r in grid])
     if not np.all(np.isfinite(previous)) or np.any(previous <= 0.0):
         raise ValueError("initial density must be positive and finite on the grid")
@@ -623,6 +760,7 @@ def solve_self_consistent(
     phi_initial, initial_df = _initial_state(
         initial_density, boundary, r_ref, gravity,
         initial_potential, initial_df, eddington_kwargs,
+        diagnostics=diagnostics,
     )
 
     map_options = dict(map_kwargs or {})
@@ -635,15 +773,33 @@ def solve_self_consistent(
     current_potential = (phi_initial if mass == 0.0 else
                          _TotalPotential(phi_initial, mass, gravity, light))
     history = []
+    diagnostic_history = []
     for iteration in range(1, max_iterations + 1):
+        iteration_started = time.perf_counter()
+        before_iteration = dict(diagnostics or {})
+        report(f"Iteracion {iteration}: 0/{len(grid)} radios")
         profile = make_final_profile(
             initial_df, phi_initial, current_potential, boundary,
-            epsrel=epsrel, limit=limit, map_kwargs=map_options,
+            epsrel=epsrel, limit=limit, map_kwargs=map_options, diagnostics=diagnostics,
         )
-        updated = (np.array([profile(float(r)) for r in grid])
-                   if _density_evaluator is None else
-                   np.asarray(_density_evaluator(iteration, grid, previous, profile,
-                                                 map_options, epsrel, limit), dtype=float))
+        records = []
+        if _density_evaluator is None:
+            values = []
+            for index, radius in enumerate(grid):
+                try:
+                    value, record = evaluate_radius(profile, float(radius), index, diagnostics)
+                except Exception as exc:
+                    report(f"ERROR en iteracion {iteration}: {exc}")
+                    raise
+                values.append(value)
+                records.append(record)
+                report(radius_message(iteration, index + 1, len(grid), record,
+                                      time.perf_counter() - iteration_started))
+            updated = np.asarray(values)
+        else:
+            updated = np.asarray(_density_evaluator(iteration, grid, previous, profile,
+                                                    map_options, epsrel, limit), dtype=float)
+        density_seconds = time.perf_counter() - iteration_started
         if updated.shape != grid.shape:
             raise ValueError("updated density must match the radial grid")
         if not np.all(np.isfinite(updated)) or np.any(updated < 0.0):
@@ -655,27 +811,60 @@ def solve_self_consistent(
         # diagnostic for JSON snapshots. Zero -> zero has change zero.
         relative_change[(~positive) & (updated > 0.0)] = 1.0
         change = float(np.max(relative_change))
-        history.append({"iteration": iteration, "max_relative_density_change": change})
+        poisson_started = time.perf_counter()
+        report(f"Iteracion {iteration}: actualizando el potencial de Poisson; cambio={change:.6g}")
         represented = _RadialDensity(grid, updated, initial_density)
         # The potential produced by this density is the next trial, including
         # on the converged iteration. The point mass is never passed to Poisson.
         if mass == 0.0 and iteration == 1 and change < rtol:
             candidate = phi_initial
         else:
-            halo = _InnerContinuedPotential(
-                make_initial_potential(represented, boundary, G=gravity, r_ref=r_ref),
-                phi_initial, float(grid[0]), represented.inner_scale,
-            )
+            if (power_law_moments and boundary == "confining"
+                    and isinstance(phi_initial, PowerLawPotential)
+                    and gravity == phi_initial.gravity
+                    and getattr(initial_density, "power_law_parameters", None)
+                    == (phi_initial.rho0, phi_initial.r0, phi_initial.gamma)):
+                halo = PowerLawMomentPotential(represented, phi_initial, r_ref=r_ref,
+                                                rtol=potential_rtol, diagnostics=diagnostics)
+            else:
+                halo = _InnerContinuedPotential(
+                    make_initial_potential(represented, boundary, G=gravity, r_ref=r_ref,
+                                           diagnostics=diagnostics),
+                    phi_initial, float(grid[0]), represented.inner_scale,
+                )
             if _potential_tabulator is not None:
                 halo = _potential_tabulator(halo, grid)
             candidate = (halo if mass == 0.0 else
                          _TotalPotential(halo, mass, gravity, light))
+        poisson_seconds = time.perf_counter() - poisson_started
+        iteration_seconds = time.perf_counter() - iteration_started
+        history.append({"iteration": iteration, "max_relative_density_change": change,
+                        "density_seconds": density_seconds,
+                        "poisson_update_seconds": poisson_seconds,
+                        "iteration_seconds": iteration_seconds})
+        if diagnostics is not None:
+            worker_detail = (getattr(_density_evaluator, "last_diagnostics", None)
+                             if _density_evaluator is not None else None)
+            parent_totals = difference(diagnostics, before_iteration)
+            worker_totals = worker_detail["totals"] if worker_detail else {}
+            diagnostic_history.append({
+                "iteration": iteration,
+                "radii": worker_detail["radii"] if worker_detail else records,
+                "worker_setup": worker_detail["setup"] if worker_detail else [],
+                "parent_totals": parent_totals,
+                "totals": totals([parent_totals, worker_totals]),
+            })
         result = SelfConsistentResult(
             grid.copy(), updated.copy(), represented, candidate,
             make_final_distribution(initial_df, phi_initial, current_potential,
                                     map_kwargs=map_options),
             change < rtol, list(history), density_potential=current_potential,
+            diagnostics=({"iterations": list(diagnostic_history),
+                          "timing_note": "Elapsed worker times are summed; Poisson quadrature time is nested in map/DF time."}
+                         if diagnostics is not None else None),
         )
+        report(f"Iteracion {iteration} terminada en {iteration_seconds:.1f}s; "
+               f"cambio maximo={change:.6g}; convergencia={result.converged}")
         if iteration_callback is not None:
             iteration_callback(result)
         if result.converged:

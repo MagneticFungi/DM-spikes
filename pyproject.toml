@@ -17,6 +17,8 @@ dependencies = [
 test = ["pytest>=7"]
 notebooks = [
     "matplotlib",
+    "pandas",
+    "nbformat",
     "ipykernel",
     "jupyterlab",
 ]

@@ -6,6 +6,7 @@ import importlib
 import json
 import math
 import multiprocessing as mp
+from multiprocessing import shared_memory
 import os
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
@@ -16,7 +17,8 @@ import numpy as np
 from .annihilations import rho_spike
 from .adiabatic_map import InitialActionTable, build_initial_action_table, solve_initial_energy
 from .constants import C_LIGHT, G
-from .density_models import HernquistPotential, NFWPotential
+from .density_models import HernquistPotential, NFWPotential, PowerLawPotential, power_law_df
+from ._diagnostics import difference, evaluate_radius, radius_message, totals
 from .eddington import TabulatedEddingtonDF, tabulate_eddington_df
 from .final_profile import (
     _InnerContinuedPotential, _RadialDensity, _TotalPotential, _initial_state, make_final_profile,
@@ -24,6 +26,8 @@ from .final_profile import (
 )
 from .initial_profile import TabulatedPotential, make_initial_potential, tabulate_potential
 from .power_law_profile import cusp_profile
+from .power_law_actions import PowerLawActionTable, build_power_law_action_table
+from .poisson_moments import PowerLawMomentPotential
 from .pseudo_isothermal_sphere import isothermal_profile
 
 
@@ -120,9 +124,13 @@ def _prepare(config):
                 span = settings.get("initial_df_logit_range", 20.0)
                 if type(span) not in (int, float) or not 0.0 < span <= 30.0:
                     raise ValueError("tabulation.initial_df_logit_range must lie between zero and 30")
-                if config["boundary"] != "finite_escape":
-                    raise ValueError("DF tabulation currently requires finite_escape")
-                if (factory not in ("dm_spikes.density_models:nfw",
+                if config["boundary"] == "confining":
+                    if not _exact_power_law(config):
+                        raise ValueError("confining action tables require a built-in power law with 0 < gamma < 2")
+                    _keys(settings, {"initial_action", "action_circularity_points",
+                                     "final_potential", "potential_rtol"},
+                          "power-law tabulation")
+                elif (factory not in ("dm_spikes.density_models:nfw",
                                     "dm_spikes.density_models:hernquist")
                         and "central_potential" not in config.get("eddington", {})):
                     raise ValueError("DF tabulation requires a known finite central_potential")
@@ -134,6 +142,8 @@ def _prepare(config):
                 if (type(potential_tolerance) not in (int, float)
                         or not 0.0 < potential_tolerance < 0.01):
                     raise ValueError("tabulation.potential_rtol must lie between zero and 0.01")
+                if config["boundary"] == "confining" and potential_tolerance <= 2e-13:
+                    raise ValueError("power-law potential_rtol must exceed 2e-13")
                 if (type(settings.get("action_points_per_decade", 6)) is not int
                         or settings.get("action_points_per_decade", 6) < 2):
                     raise ValueError("tabulation.action_points_per_decade must be at least two")
@@ -169,6 +179,28 @@ def _density_from_spec(spec):
     if not callable(density):
         raise TypeError("density factory must return a callable")
     return density
+
+
+def _exact_power_law(config):
+    return (config["density"]["factory"] == "dm_spikes.density_models:power_law"
+            and config["boundary"] == "confining"
+            and 0.0 < float(config["density"].get("parameters", {}).get("gamma", 0)) < 2.0)
+
+
+def _configured_initial_state(config, density, diagnostics=None):
+    """Use the same initial energy convention in the parent and every worker."""
+    if _exact_power_law(config):
+        options = config.get("eddington", {})
+        if options.get("central_potential", 0.0) != 0.0:
+            raise ValueError("the exact power-law initial system uses central_potential=0")
+        parameters = config["density"]["parameters"]
+        potential = PowerLawPotential(**parameters, G=config.get("G", G))
+        distribution = power_law_df(**parameters, G=config.get("G", G))
+        return potential, distribution
+    return _initial_state(
+        density, config["boundary"], config.get("r_ref"), config.get("G", G),
+        eddington_kwargs=config.get("eddington", {}), diagnostics=diagnostics,
+    )
 
 
 def _direct_initial_state(config, density):
@@ -299,30 +331,59 @@ class _InitialTableEvaluator:
 _worker_state = None
 
 
-def _initialize_radial_worker(config, table_data=None):
+def _initialize_radial_worker(config, table_data=None, diagnostics=False):
     global _worker_state
+    started = time.perf_counter()
+    counters = {} if diagnostics else None
     # Factories can return local closures; construct them inside each process.
     density = _density_from_spec(config["density"])
     gravity = config.get("G", G)
-    if table_data is None:
-        phi_initial, initial_df = _initial_state(
-            density, config["boundary"], config.get("r_ref"), gravity,
-            eddington_kwargs=config.get("eddington", {}),
-        )
+    if table_data is None or table_data.get("kind") == "power_law_action":
+        phi_initial, initial_df = _configured_initial_state(config, density, counters)
     else:
         phi_initial, initial_df = _tabulated_initial_state(config, density, table_data)
     action_table = None
     if table_data is not None and "action" in table_data:
         table = table_data["action"]
-        action_table = InitialActionTable(
-            phi_initial, table["central_potential"], table["log_scales"],
-            table["circularities"], table["binding_logits"],
-        )
+        if table_data.get("kind") == "power_law_action":
+            action_table = PowerLawActionTable(
+                phi_initial, table["circularities"], table["log_energies"],
+            )
+        else:
+            action_table = InitialActionTable(
+                phi_initial, table["central_potential"], table["log_scales"],
+                table["circularities"], table["binding_logits"],
+            )
     _worker_state = {
         "config": config, "density": density, "phi_initial": phi_initial,
         "initial_df": initial_df, "iteration": None, "profile": None,
         "action_table": action_table,
+        "counters": counters,
+        "initial_setup": {"initial_seconds": time.perf_counter() - started,
+                          **difference(counters or {}, {})},
     }
+
+
+@contextmanager
+def _read_moment_data(data):
+    if "shared_memory" not in data:
+        yield data
+        return
+    block = shared_memory.SharedMemory(name=data["shared_memory"])
+    local = dict(data)
+    try:
+        shape = tuple(data["shape"])
+        if (len(shape) != 2 or shape[0] != 9 or type(shape[1]) is not int
+                or not 3 <= shape[1] <= 65538 or 8 * math.prod(shape) > block.size):
+            raise ValueError("invalid shared Poisson moment buffer")
+        local["arrays"] = np.ndarray(shape, dtype=np.float64, buffer=block.buf)
+        local["arrays"].setflags(write=False)
+        # The potential copies once per worker/iteration. This allows the
+        # shared handle to close immediately, without keeping dangling views.
+        yield local
+    finally:
+        local.pop("arrays", None)
+        block.close()
 
 
 def _radial_block(iteration, grid, previous, start, radii, map_options, epsrel, limit,
@@ -330,21 +391,40 @@ def _radial_block(iteration, grid, previous, start, radii, map_options, epsrel, 
     state = _worker_state
     if state is None:
         raise RuntimeError("radial worker has not been initialized")
+    setup = None
     if state["iteration"] != iteration:
+        setup_started = time.perf_counter()
+        before_setup = dict(state["counters"] or {})
         config = state["config"]
         mass, gravity = config["M_bh"], config.get("G", G)
         if iteration == 1:
             halo = state["phi_initial"]
         else:
             represented = _RadialDensity(grid, previous, state["density"])
-            halo = _InnerContinuedPotential(
-                make_initial_potential(
-                    represented, config["boundary"], G=gravity, r_ref=config.get("r_ref"),
-                ),
-                state["phi_initial"], float(grid[0]), represented.inner_scale,
-            )
-            if potential_table_data is not None:
-                halo = TabulatedPotential(halo, *potential_table_data)
+            if isinstance(potential_table_data, dict) and potential_table_data.get("kind") == "power_law_moments":
+                with _read_moment_data(potential_table_data) as data:
+                    halo = PowerLawMomentPotential(
+                        represented, state["phi_initial"], r_ref=config["r_ref"],
+                        rtol=data["rtol"], table_data=data, diagnostics=state["counters"],
+                    )
+            elif _exact_power_law(config) and config.get("tabulation", {}).get("final_potential", True):
+                # Standalone/private worker calls may have no parent table.
+                # The public parallel driver always supplies the shared table.
+                halo = PowerLawMomentPotential(
+                    represented, state["phi_initial"], r_ref=config["r_ref"],
+                    rtol=config.get("tabulation", {}).get("potential_rtol", 1e-9),
+                    diagnostics=state["counters"],
+                )
+            else:
+                halo = _InnerContinuedPotential(
+                    make_initial_potential(
+                        represented, config["boundary"], G=gravity, r_ref=config.get("r_ref"),
+                        diagnostics=state["counters"],
+                    ),
+                    state["phi_initial"], float(grid[0]), represented.inner_scale,
+                )
+                if potential_table_data is not None:
+                    halo = TabulatedPotential(halo, *potential_table_data)
         potential = (halo if mass == 0.0 else
                      _TotalPotential(halo, mass, gravity,
                                      config.get("clight", C_LIGHT)))
@@ -354,17 +434,26 @@ def _radial_block(iteration, grid, previous, start, radii, map_options, epsrel, 
         state["profile"] = make_final_profile(
             state["initial_df"], state["phi_initial"], potential, config["boundary"],
             epsrel=epsrel, limit=limit, map_kwargs=local_map_options,
+            diagnostics=state["counters"],
         )
         state["iteration"] = iteration
-    values = []
+        setup = {"pid": os.getpid(), "seconds": time.perf_counter() - setup_started,
+                 **difference(state["counters"] or {}, before_setup)}
+        if iteration == 1:
+            setup.update(totals([setup, state["initial_setup"]]))
+            setup["initial_seconds"] = state["initial_setup"]["initial_seconds"]
+    values, records = [], []
     for offset, radius in enumerate(radii):
         try:
-            values.append(float(state["profile"](radius)))
+            value, record = evaluate_radius(state["profile"], radius, start + offset,
+                                            state["counters"])
+            values.append(value)
+            records.append(record)
         except Exception as exc:
             raise RuntimeError(
                 f"iteration {iteration}, radius index {start + offset} (r={radius:g}): {exc}"
             ) from exc
-    return start, values, os.getpid()
+    return start, values, os.getpid(), records, setup
 
 
 @contextmanager
@@ -398,13 +487,20 @@ def _positive_integer(value, name):
 
 
 class _RadialEvaluator:
-    def __init__(self, executor, workers, block_size):
+    def __init__(self, executor, workers, block_size, report=None, progress_interval=10.0):
         self.executor = executor
         self.workers = workers
         self.block_size = block_size
         self.pids = set()
+        self.report = report if report is not None else lambda message: None
+        self.progress_interval = progress_interval
+        self.last_diagnostics = None
 
     def __call__(self, iteration, grid, previous, profile, map_options, epsrel, limit):
+        started = time.perf_counter()
+        completed = 0
+        records = [None] * len(grid)
+        setup_records = []
         # The callback returns only after every radius is filled. The parent
         # then applies Poisson and the convergence test before another iteration.
         values = np.empty(len(grid), dtype=float)
@@ -413,8 +509,9 @@ class _RadialEvaluator:
                             if key != "initial_action_table"}
         potential = getattr(profile, "potential", None)
         halo = getattr(potential, "halo", potential)
-        potential_table_data = (halo.table_data() if isinstance(halo, TabulatedPotential)
+        potential_table_data = (halo.table_data() if isinstance(halo, (TabulatedPotential, PowerLawMomentPotential))
                                 else None)
+        shared_owner = None
         blocks = iter(range(0, len(grid), self.block_size))
         pending = set()
 
@@ -430,26 +527,74 @@ class _RadialEvaluator:
             ))
             return True
 
-        for _ in range(min(2 * self.workers, math.ceil(len(grid) / self.block_size))):
-            submit_one()
         try:
+            if isinstance(halo, PowerLawMomentPotential):
+                arrays = np.ascontiguousarray(potential_table_data["arrays"], dtype=np.float64)
+                shared_owner = shared_memory.SharedMemory(create=True, size=arrays.nbytes)
+                np.ndarray(arrays.shape, dtype=np.float64, buffer=shared_owner.buf)[:] = arrays
+                potential_table_data = {key: value for key, value in potential_table_data.items() if key != "arrays"}
+                potential_table_data.update(shared_memory=shared_owner.name, shape=arrays.shape)
+            for _ in range(min(2 * self.workers, math.ceil(len(grid) / self.block_size))):
+                submit_one()
             while pending:
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                done, pending = wait(pending, timeout=self.progress_interval,
+                                     return_when=FIRST_COMPLETED)
+                if not done:
+                    self.report(f"Iteracion {iteration}: {completed}/{len(grid)} radios; "
+                                f"transcurrido={time.perf_counter() - started:.1f}s; "
+                                f"esperando resultados; bloques pendientes={len(pending)}")
                 for future in done:
-                    start, block, pid = future.result()
+                    start, block, pid, block_records, setup = future.result()
                     values[start:start + len(block)] = block
                     self.pids.add(pid)
+                    if setup is not None:
+                        setup_records.append(setup)
+                    for record in block_records:
+                        records[record["index"]] = record
+                        completed += 1
+                        self.report(radius_message(iteration, completed, len(grid), record,
+                                                   time.perf_counter() - started))
                     submit_one()
-        except BaseException:
+        except BaseException as exc:
+            self.report(f"ERROR en iteracion {iteration}: {exc}. Se cancelan tareas pendientes; "
+                        "el cierre del pool espera a las tareas que ya estaban ejecutandose.")
             for future in pending:
                 future.cancel()
+            # Running tasks may still be attaching to this iteration's shared
+            # buffer. Keep it alive until those tasks have exited.
+            if shared_owner is not None and pending:
+                wait(pending)
             raise
+        finally:
+            if shared_owner is not None:
+                shared_owner.close()
+                shared_owner.unlink()
+        self.last_diagnostics = {"radii": records, "setup": setup_records,
+                                 "totals": totals(records + setup_records)}
         return values
 
 
 def _prepare_initial_tables(config, density, grid, solver, options, *,
                             max_workers, inner_threads, report):
     """Finish the initial tables before starting the radial iteration pool."""
+    if _exact_power_law(config):
+        phi_initial, initial_df = _configured_initial_state(config, density)
+        options.update(initial_potential=phi_initial, initial_df=initial_df)
+        report("Ley de potencia: potencial y DF iniciales exactos; Phi_i(0)=0")
+        settings = config["tabulation"]
+        if not settings.get("initial_action", False) or config["M_bh"] == 0.0:
+            return None
+        # A single dimensionless curve replaces a two-dimensional energy grid.
+        # Build in the parent once; spawn workers receive only its fixed arrays.
+        action_table = build_power_law_action_table(
+            phi_initial, circularity_points=settings.get("action_circularity_points", 129),
+            on_progress=report,
+        )
+        options["map_kwargs"] = dict(solver.get("map_kwargs", {}), initial_action_table=action_table)
+        return {"kind": "power_law_action", "action": {
+            "circularities": action_table.circularities,
+            "log_energies": action_table.log_energies,
+        }}
     with ExitStack() as resources:
         evaluator = None
         if max_workers is not None:
@@ -506,7 +651,8 @@ def _prepare_initial_tables(config, density, grid, solver, options, *,
 
 
 def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
-             on_iteration=None, return_on_max_iterations=False, on_progress=None):
+             on_iteration=None, return_on_max_iterations=False, on_progress=None,
+             diagnostics=False, progress_interval=10.0):
     started = time.perf_counter()
     report = on_progress if on_progress is not None else lambda message: None
     try:
@@ -515,6 +661,7 @@ def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
         engine = config.get("engine", "numerical")
         result = {"id": config["id"], "config": config, "radii": radii.tolist()}
         if engine == "numerical":
+            counters = {} if diagnostics else None
             solver = dict(config.get("solver", {}))
             grid = solver.pop("radial_grid", config["radii"])
             initial_density = _density_from_spec(config["density"])
@@ -525,6 +672,11 @@ def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
                 iteration_callback=on_iteration,
                 return_on_max_iterations=return_on_max_iterations, **solver,
             )
+            options.update(diagnostics=counters, progress_callback=report)
+            if _exact_power_law(config):
+                settings = config.get("tabulation", {})
+                options.update(power_law_moments=settings.get("final_potential", True),
+                               potential_rtol=settings.get("potential_rtol", 1e-9))
             table_data = None
             if "tabulation" in config:
                 table_data = _prepare_initial_tables(
@@ -532,7 +684,7 @@ def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
                     max_workers=max_workers, inner_threads=inner_threads, report=report,
                 )
                 settings = config["tabulation"]
-                if settings.get("final_potential", False):
+                if settings.get("final_potential", False) and not _exact_power_law(config):
                     potential_rtol = settings.get("potential_rtol", 1e-7)
 
                     def tabulator(halo, radial_grid):
@@ -546,6 +698,13 @@ def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
                         return table
 
                     options["_potential_tabulator"] = tabulator
+            else:
+                report("Preparando el sistema inicial")
+                phi_initial, initial_df = _configured_initial_state(config, initial_density, counters)
+                options.update(initial_potential=phi_initial, initial_df=initial_df)
+                if _exact_power_law(config):
+                    report("Ley de potencia: potencial y DF iniciales exactos; Phi_i(0)=0")
+            initial_diagnostics = dict(counters or {})
             if max_workers is None:
                 report("Iniciando las iteraciones: cálculo serial de radios")
                 equilibrium = solve_self_consistent(initial_density, grid, mass, **options)
@@ -555,9 +714,9 @@ def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
                 with _spawn_environment(inner_threads):
                     with ProcessPoolExecutor(
                         max_workers=workers, mp_context=mp.get_context("spawn"),
-                        initializer=_initialize_radial_worker, initargs=(config, table_data),
+                        initializer=_initialize_radial_worker, initargs=(config, table_data, diagnostics),
                     ) as pool:
-                        evaluator = _RadialEvaluator(pool, workers, block_size)
+                        evaluator = _RadialEvaluator(pool, workers, block_size, report, progress_interval)
                         equilibrium = solve_self_consistent(
                             initial_density, grid, mass, _density_evaluator=evaluator,
                             **options,
@@ -578,6 +737,21 @@ def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
                 ],
                 "potential_grid": [equilibrium.potential(float(r)) for r in equilibrium.radii],
             }
+            if diagnostics:
+                result["self_consistent"]["diagnostics"] = equilibrium.diagnostics
+                result["self_consistent"]["initial_diagnostics"] = initial_diagnostics
+            result["self_consistent"]["initial_system"] = (
+                {"potential": "power_law_exact", "df": "power_law_exact", "central_potential": 0.0}
+                if _exact_power_law(config) else {"potential": "configured", "df": "eddington"}
+            )
+            if _exact_power_law(config):
+                action_data = (table_data or {}).get("action")
+                result["self_consistent"]["initial_system"].update(
+                    action_map="power_law_inverse_table_verified" if action_data else "direct",
+                    action_table_nodes=len(action_data["circularities"]) if action_data else 0,
+                    density_quadrature="power_law_weighted_bounded_tail",
+                    halo_potential=("power_law_moments" if options["power_law_moments"] else "direct_poisson"),
+                )
         else:
             radius_s = schwarzschild_radius(mass, G=gravity, clight=config.get("clight", C_LIGHT))
             parameters = config.get("parameters", {})
@@ -599,11 +773,19 @@ def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
 
 
 def run_profile(config, *, max_workers=None, block_size=1, inner_threads=1,
-                on_iteration=None, return_on_max_iterations=False, on_progress=None):
+                on_iteration=None, return_on_max_iterations=False, on_progress=None,
+                diagnostics=False, progress_interval=10.0):
     """Parallelize initial table samples and radial blocks with max_workers.
 
-    Optional on_progress receives stage and initial-table progress messages
-    in the parent process. Profiles and self-consistency iterations remain
+    Built-in confining power laws with 0 < gamma < 2 use an exact initial
+    potential and DF with Phi_i(0)=0 in the parent and in every worker.
+    tabulation.initial_action=True builds a single dimensionless inverse-action
+    table for those power laws (129 shape nodes by default), reused throughout
+    the iterations. Each interpolation is checked by physical action quadrature.
+    Optional on_progress receives stage, radius, waiting and error messages
+    in the parent process. diagnostics=True retains map/DF/Poisson timings
+    in self_consistent.diagnostics and in on_iteration states.
+    Profiles and self-consistency iterations remain
     sequential; Poisson updates and interpolation refinement are coordinated
     by the parent.
     """
@@ -615,13 +797,17 @@ def run_profile(config, *, max_workers=None, block_size=1, inner_threads=1,
         raise TypeError("on_iteration must be callable")
     if on_progress is not None and not callable(on_progress):
         raise TypeError("on_progress must be callable")
+    if type(diagnostics) is not bool:
+        raise TypeError("diagnostics must be boolean")
+    _positive(progress_interval, "progress_interval")
     if type(return_on_max_iterations) is not bool:
         raise TypeError("return_on_max_iterations must be boolean")
     return _execute(_prepare(config), max_workers=max_workers,
                     block_size=block_size, inner_threads=inner_threads,
                     on_iteration=on_iteration,
                     return_on_max_iterations=return_on_max_iterations,
-                    on_progress=on_progress)
+                    on_progress=on_progress, diagnostics=diagnostics,
+                    progress_interval=progress_interval)
 
 
 def run_profiles(configs, *, backend=None, max_workers=None,

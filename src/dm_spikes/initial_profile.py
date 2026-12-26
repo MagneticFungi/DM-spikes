@@ -24,6 +24,7 @@ from scipy.integrate import IntegrationWarning, quad
 from scipy.interpolate import CubicHermiteSpline
 
 from .constants import G as DEFAULT_G
+from ._diagnostics import timed_call
 
 
 _LOG_MAX = math.log(np.finfo(float).max) - 0.02
@@ -60,11 +61,13 @@ class _InitialPotential:
         boundary: str,
         gravitational_constant: float,
         reference_radius: float | None,
+        diagnostics: dict | None = None,
     ) -> None:
         self._density = density
         self._boundary = boundary
         self._G = gravitational_constant
         self._r_ref = reference_radius
+        self._diagnostics = diagnostics
         # A represented density is smooth within each interpolation interval.
         # Share its knots with every Poisson quadrature, including direct
         # evaluations outside the potential table in a fresh radial worker.
@@ -96,16 +99,15 @@ class _InitialPotential:
             raise ArithmeticError(f"density must be finite and nonnegative at r={radius:g}")
         return value
 
-    @staticmethod
     def _integrate(
-        integrand: Callable[[float], float], a: float, b: float, name: str,
+        self, integrand: Callable[[float], float], a: float, b: float, name: str,
         *, breakpoints: tuple[float, ...] = (),
     ) -> float:
         """Integrate separately on pieces delimited by sorted breakpoints."""
         if a == b:
             return 0.0
         if b < a:
-            return -_InitialPotential._integrate(
+            return -self._integrate(
                 integrand, b, a, name, breakpoints=breakpoints,
             )
         start = bisect_right(breakpoints, a)
@@ -118,7 +120,7 @@ class _InitialPotential:
                 if left == right:
                     continue
                 try:
-                    value, error = quad(
+                    value, error = timed_call(self._diagnostics, "poisson", quad,
                         integrand, left, right, epsabs=0.0, epsrel=_QUAD_RTOL, limit=200,
                     )
                 except IntegrationWarning as exc:
@@ -386,6 +388,12 @@ class _InitialPotential:
             raise ArithmeticError(f"initial potential underflowed at r={radius:g}")
         return value
 
+    def log_circular_momentum_squared(self, log_radius: float) -> float:
+        """Mass equation for a potential built from nonnegative density."""
+        radius = _positive_radius(math.exp(log_radius))
+        mass = self._mass(radius)
+        return math.log(self._G) + math.log(mass) + log_radius if mass else -math.inf
+
     def prime(self, radius: float) -> float:
         """Return phi'(r) = G M(r)/r²."""
         radius = _positive_radius(radius)
@@ -448,6 +456,7 @@ def make_initial_potential(
     *,
     G: float = DEFAULT_G,
     r_ref: float | None = None,
+    diagnostics: dict | None = None,
 ) -> _InitialPotential:
     """Build the spherical initial potential for a generic density.
 
@@ -488,7 +497,9 @@ def make_initial_potential(
         if r_ref is None:
             raise ValueError("confining requires a positive finite r_ref")
         reference_radius = _positive_radius(r_ref)
-    result = _InitialPotential(density, boundary, gravitational_constant, reference_radius)
+    if diagnostics is not None and not isinstance(diagnostics, dict):
+        raise TypeError("diagnostics must be a dictionary or None")
+    result = _InitialPotential(density, boundary, gravitational_constant, reference_radius, diagnostics)
     result._rho(1.0)
     return result
 

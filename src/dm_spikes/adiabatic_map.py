@@ -92,8 +92,63 @@ def _orbit_energy_coordinates(energy, potential):
     return None, None
 
 
-def _find_effective_minimum(L, potential, root_xtol, maxiter, max_expansions):
-    """Bracket the unique minimum from r = 1, then refine it in log(r)."""
+def _mass_circular_log_radius(L, log_momentum_squared, root_xtol, maxiter, max_expansions):
+    """Solve G*M(<r)*r=L**2 for a declared nonnegative spherical mass.
+
+    Work in log radius and use a bounded residual. Neither the energy zero
+    nor overflow in M*r or L**2 affects this search. The provider returns
+    log(G*M*r); -infinity denotes an empty enclosed mass.
+    """
+    target = 2.0 * math.log(L)
+
+    def residual(coordinate):
+        _radius_from_log(coordinate)
+        value = float(log_momentum_squared(coordinate))
+        if math.isnan(value):
+            raise FloatingPointError("circular-orbit mass relation returned NaN")
+        return math.tanh(0.5 * (value - target))
+
+    previous = 0.0
+    previous_value = residual(previous)
+    if previous_value == 0.0:
+        return previous
+    direction = 1.0 if previous_value < 0.0 else -1.0
+    for _ in range(max_expansions):
+        following = previous + direction * _LOG_RADIUS_STEP
+        try:
+            value = residual(following)
+        except OverflowError as exc:
+            raise RuntimeError("circular-orbit mass root exceeds the numerical radius range") from exc
+        if value == 0.0:
+            return float(following)
+        if (value > 0.0) != (previous_value > 0.0):
+            return float(brentq(residual, *sorted((previous, following)),
+                                xtol=root_xtol, rtol=_MIN_BRENT_RTOL, maxiter=maxiter))
+        previous, previous_value = following, value
+    raise RuntimeError("could not bracket circular-orbit mass root within max_expansions")
+
+
+def _find_effective_minimum(L, potential, root_xtol, maxiter, max_expansions, *, _cache=None):
+    """Find the minimum analytically, by enclosed mass, or by minimization."""
+    key = (id(potential), L, root_xtol, maxiter, max_expansions)
+    if _cache is not None and key in _cache:
+        return _cache[key]
+    analytic = getattr(potential, "circular_log_radius", None)
+    mass_relation = getattr(potential, "log_circular_momentum_squared", None)
+    if L > 0.0 and (callable(analytic) or callable(mass_relation)):
+        log_radius = (float(analytic(L)) if callable(analytic) else
+                      _mass_circular_log_radius(L, mass_relation, root_xtol, maxiter, max_expansions))
+        radius = _radius_from_log(log_radius)
+        energy = effective_potential(radius, L, potential)
+        # The circular kinetic scale remains resolved when an arbitrary
+        # additive potential offset hides differences between neighboring Phi.
+        scale = math.exp(2.0 * (math.log(L) - log_radius))
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise FloatingPointError("circular kinetic scale is outside float64")
+        result = log_radius, energy, scale
+        if _cache is not None:
+            _cache[key] = result
+        return result
     has_center_offset = callable(getattr(potential, "offset_from_center", None))
     offset = None
     if has_center_offset:
@@ -198,7 +253,10 @@ def _find_effective_minimum(L, potential, root_xtol, maxiter, max_expansions):
             _finite_scalar(potential.central_potential, "central potential"),
             best_value,
         ))
-    return float(best_log), float(best_value), float(local_energy_scale)
+    result = float(best_log), float(best_value), float(local_energy_scale)
+    if _cache is not None:
+        _cache[key] = result
+    return result
 
 
 def _expand_turning_root(
@@ -283,12 +341,16 @@ def find_turning_points(
     max_expansions=2048,
     orbit_atol=0.0,
     orbit_rtol=32.0 * _FLOAT_EPS,
+    _minimum_cache=None,
 ):
     """Find the turning radii of a single bound orbit without radial bounds.
 
     The scalar potential must describe one effective-potential well over the
-    relevant positive radii. Searches begin at r = 1 in the potential's radius
-    units and expand by factors of two. For L = 0, a finite inner return is
+    relevant positive radii. For L > 0, declared exact power laws supply an
+    analytic circular radius; declared nonnegative spherical mass models
+    supply a monotone mass equation. Other potentials use minimization.
+    Numerical minimum searches begin at r = 1; turning-point searches
+    expand by factors of two from the minimum. For L = 0, a finite inner return is
     found if present; otherwise an allowed interval reaching the numerical
     center uses r_minus = 0. A negative-infinite central limit is accepted
     only during this inward radial search. Failure to find an outer return
@@ -351,6 +413,7 @@ def find_turning_points(
             root_xtol,
             maxiter,
             max_expansions,
+            _cache=_minimum_cache,
         )
     else:
         log_peak = 0.0
@@ -459,6 +522,7 @@ def radial_action(
     radicand_atol=0.0,
     radicand_rtol=1e-10,
     return_error=False,
+    _minimum_cache=None,
 ):
     """Evaluate the normalized radial action for a supplied potential.
 
@@ -498,6 +562,7 @@ def radial_action(
         max_expansions=max_expansions,
         orbit_atol=orbit_atol,
         orbit_rtol=orbit_rtol,
+        _minimum_cache=_minimum_cache,
     )
 
     if r_minus == r_plus:
@@ -604,6 +669,8 @@ def _automatic_energy_bracket(
     max_expansions,
     root_xtol,
     minimum_maxiter,
+    *,
+    _minimum_cache=None,
 ):
     """Bracket the target action using energies at positive trial radii."""
     def trial_energy(log_radius):
@@ -630,6 +697,7 @@ def _automatic_energy_bracket(
         log_minimum, energy_min, _ = _find_effective_minimum(
             angular_momentum, potential, root_xtol, minimum_maxiter,
             max_expansions,
+            _cache=_minimum_cache,
         )
         action_min = 0.0
         outward_start = log_minimum
@@ -641,7 +709,8 @@ def _automatic_energy_bracket(
         if energy_at_one <= energy_at_half and energy_at_one <= energy_at_two:
             # A radial orbit may have a finite-radius minimum.
             log_minimum, energy_min, _ = _find_effective_minimum(
-                0.0, potential, root_xtol, minimum_maxiter, max_expansions
+                0.0, potential, root_xtol, minimum_maxiter, max_expansions,
+                _cache=_minimum_cache,
             )
             action_min = 0.0
             outward_start = log_minimum
@@ -652,7 +721,8 @@ def _automatic_energy_bracket(
                 )
             # r=1 is inside the finite-radius minimum; move to its outer side.
             log_minimum, energy_min, _ = _find_effective_minimum(
-                0.0, potential, root_xtol, minimum_maxiter, max_expansions
+                0.0, potential, root_xtol, minimum_maxiter, max_expansions,
+                _cache=_minimum_cache,
             )
             action_min = 0.0
             outward_start = log_minimum
@@ -681,6 +751,7 @@ def _automatic_energy_bracket(
                         log_minimum, energy_min, _ = _find_effective_minimum(
                             0.0, potential, root_xtol, minimum_maxiter,
                             max_expansions,
+                            _cache=_minimum_cache,
                         )
                         action_min = 0.0
                         break
@@ -771,6 +842,8 @@ def solve_initial_energy(
     the initial energy. An explicit ``E_bracket=(E_min, E_max)`` remains
     available; both endpoints must correspond to bound initial orbits.
     Turning radii are found automatically for every trial energy. The
+    effective-potential minimum is reused within this solve at fixed L and
+    search settings. Refined or centered solves create a fresh cache. The
     potential must have a single relevant radial well. The geometric search
     is limited by ``max_bracket_expansions``. Brent solves on a fraction of
     the energy interval so its relative tolerance is unaffected by adding
@@ -820,13 +893,15 @@ def solve_initial_energy(
         raise TypeError("radial_action_kwargs must be a dictionary or None.")
     else:
         radial_action_kwargs = dict(radial_action_kwargs)
-    if "return_error" in radial_action_kwargs:
+    if {"return_error", "_minimum_cache"} & radial_action_kwargs.keys():
         raise ValueError(
-            "radial_action_kwargs cannot override return_error."
+            "radial_action_kwargs cannot override return_error or the internal minimum cache."
         )
 
+    minimum_cache = {}
     target_action = (radial_action(
         energy_prime, angular_momentum_prime, final_potential,
+        _minimum_cache=minimum_cache,
         **radial_action_kwargs,
     ) if _target_action is None else _finite_scalar(_target_action, "target_action"))
     if target_action < 0.0:
@@ -866,6 +941,7 @@ def solve_initial_energy(
             energy,
             angular_momentum_prime,
             potential,
+            _minimum_cache=minimum_cache,
             **action_kwargs,
         )
 
@@ -885,6 +961,7 @@ def solve_initial_energy(
                 max_bracket_expansions,
                 minimum_xtol,
                 minimum_maxiter,
+                _minimum_cache=minimum_cache,
             )
         )
     else:
@@ -1003,6 +1080,7 @@ def solve_initial_energy(
             angular_momentum_prime,
             potential,
             return_error=True,
+            _minimum_cache=minimum_cache,
             **kwargs,
         )
         tolerance = action_tolerance(action)

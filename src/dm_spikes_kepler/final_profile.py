@@ -9,6 +9,7 @@ hole. Its energy zero must match the supplied initial distribution function.
 from __future__ import annotations
 
 import math
+import time
 import warnings
 from collections.abc import Callable
 
@@ -17,6 +18,7 @@ from scipy.integrate import IntegrationWarning, quad
 
 from .adiabatic_map import solve_initial_energy
 from .constants import C_LIGHT, G
+from .eddington import TabulatedEddingtonDF
 
 
 def _positive_finite(value: float, name: str) -> float:
@@ -77,6 +79,7 @@ def make_final_distribution(
     *,
     G: float = G,
     map_kwargs: dict | None = None,
+    diagnostics: dict | None = None,
 ) -> Callable[[float, float], float]:
     """Return f'(E',L') = f_i(E(E',L')) using the general adiabatic map.
 
@@ -85,6 +88,8 @@ def make_final_distribution(
     solver settings to ``solve_initial_energy``; it cannot replace G or any
     of the four required inputs. Mapping errors propagate rather than being
     interpreted as zero phase-space density.
+    If supplied, ``diagnostics`` accumulates call counts and elapsed seconds
+    separately for the energy map and the initial DF, including failed calls.
     """
     if not callable(initial_df) or not callable(initial_potential):
         raise TypeError("initial_df and initial_potential must be callable")
@@ -96,19 +101,58 @@ def make_final_distribution(
         options = dict(map_kwargs)
     else:
         raise TypeError("map_kwargs must be a dictionary or None")
+    action_table = options.pop("initial_action_table", None)
+    if action_table is not None and action_table.potential is not initial_potential:
+        raise ValueError("initial_action_table must use the supplied initial potential")
     if any(key in options for key in ("G", "E_prime", "L_prime", "M_bh", "potential")):
         raise ValueError("map_kwargs cannot replace G or the mapping inputs")
+    if diagnostics is not None:
+        if not isinstance(diagnostics, dict):
+            raise TypeError("diagnostics must be a dictionary or None")
+        for stage in ("map", "df"):
+            diagnostics.setdefault(stage + "_calls", 0)
+            diagnostics.setdefault(stage + "_seconds", 0.0)
+        for key in ("action_table_accepted", "action_table_corrected", "action_table_fallback",
+                    "df_table_accepted", "df_table_fallback"):
+            diagnostics.setdefault(key, 0)
+
+    def evaluate(stage, function, *args, **kwargs):
+        if diagnostics is None:
+            return function(*args, **kwargs)
+        started = time.perf_counter()
+        diagnostics[stage + "_calls"] += 1
+        try:
+            return function(*args, **kwargs)
+        finally:
+            diagnostics[stage + "_seconds"] += time.perf_counter() - started
 
     def final_distribution(E_prime: float, L_prime: float) -> float:
-        initial_energy = solve_initial_energy(
-            E_prime, L_prime, mass, initial_potential, G=gravity, **options
-        )
+        if action_table is None:
+            initial_energy = evaluate("map", solve_initial_energy,
+                E_prime, L_prime, mass, initial_potential, G=gravity, **options)
+        else:
+            accepted, corrected, fallback = action_table.accepted, action_table.corrected, action_table.fallback
+            try:
+                initial_energy = evaluate("map", action_table.map,
+                    E_prime, L_prime, mass, G=gravity, options=options)
+            finally:
+                if diagnostics is not None:
+                    diagnostics["action_table_accepted"] += action_table.accepted - accepted
+                    diagnostics["action_table_corrected"] += action_table.corrected - corrected
+                    diagnostics["action_table_fallback"] += action_table.fallback - fallback
+        df_table = isinstance(initial_df, TabulatedEddingtonDF)
+        if df_table:
+            df_accepted, df_fallback = initial_df.accepted, initial_df.fallback
         try:
-            value = float(initial_df(initial_energy))
+            value = float(evaluate("df", initial_df, initial_energy))
         except (TypeError, ValueError, OverflowError) as exc:
             raise ArithmeticError(
                 f"initial DF cannot be evaluated at mapped energy E={initial_energy:g}"
             ) from exc
+        finally:
+            if df_table and diagnostics is not None:
+                diagnostics["df_table_accepted"] += initial_df.accepted - df_accepted
+                diagnostics["df_table_fallback"] += initial_df.fallback - df_fallback
         if not math.isfinite(value) or value < 0.0:
             raise ArithmeticError(
                 f"initial DF must be finite and nonnegative at E={initial_energy:g}"
@@ -212,15 +256,18 @@ def make_final_profile(
     epsrel: float = 1e-6,
     limit: int = 100,
     map_kwargs: dict | None = None,
+    diagnostics: dict | None = None,
 ) -> Callable[[float], float]:
     """Return rho'(r) by composing the adiabatic map and final DF integral.
 
-    Build ``initial_potential`` with ``make_initial_potential`` and
-    ``initial_df`` with ``make_eddington_df`` first. This direct inversion is
-    intentionally untabulated and can be expensive at many radii.
+    Supply a potential and a DF with the same energy zero. The DF may come
+    from ``make_eddington_df`` or an exact profile-specific expression. The
+    action map optionally uses a checked initial-action table. Diagnostics accumulate timings
+    in the supplied dictionary over all radii evaluated by this callable.
     """
     f_prime = make_final_distribution(
-        initial_df, initial_potential, M_bh, G=G, map_kwargs=map_kwargs
+        initial_df, initial_potential, M_bh, G=G, map_kwargs=map_kwargs,
+        diagnostics=diagnostics,
     )
 
     def final_density(radius: float) -> float:
