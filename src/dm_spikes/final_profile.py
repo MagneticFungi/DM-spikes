@@ -25,6 +25,7 @@ from .constants import C_LIGHT, G
 from .eddington import make_eddington_df
 from .initial_profile import make_initial_potential
 from .density_models import PowerLawPotential
+from .stellar import HaloWithStars, halo_part, stellar_part
 from .power_law_density import PowerLawDensityIntegral
 from .poisson_moments import PowerLawMomentPotential
 from ._diagnostics import difference, evaluate_radius, radius_message, timed_call, totals
@@ -416,8 +417,10 @@ class _TotalPotential:
 
     radial_center_allowed = True
 
-    def __init__(self, halo, mass, gravity, clight=C_LIGHT):
+    def __init__(self, halo, mass, gravity, clight=C_LIGHT, stellar=None):
         self.halo = halo
+        # Optional fixed (non-responding) stellar potential; never passed to Poisson.
+        self.stellar = stellar
         self.gm = gravity * mass
         light = float(clight)
         if not math.isfinite(light) or light <= 0.0:
@@ -425,19 +428,26 @@ class _TotalPotential:
         self.capture_angular_momentum = 4.0 * self.gm / light
         # Only declared nonnegative spherical mass models expose this hook.
         # A generic callable (even one with prime) retains minimization.
-        if callable(getattr(halo, "log_circular_momentum_squared", None)):
+        if (callable(getattr(halo, "log_circular_momentum_squared", None))
+                and (stellar is None
+                     or callable(getattr(stellar, "log_circular_momentum_squared", None)))):
             self.log_circular_momentum_squared = self._log_circular_momentum_squared
 
     def _log_circular_momentum_squared(self, log_radius):
         halo = self.halo.log_circular_momentum_squared(log_radius)
         central = math.log(self.gm) + log_radius if self.gm else -math.inf
+        if self.stellar is not None:
+            halo = float(np.logaddexp(halo, self.stellar.log_circular_momentum_squared(log_radius)))
         return float(np.logaddexp(halo, central))
 
     def __call__(self, radius):
-        return math.fsum((self.halo(radius), -self.gm / radius))
+        if self.stellar is None:
+            return math.fsum((self.halo(radius), -self.gm / radius))
+        return math.fsum((self.halo(radius), self.stellar(radius), -self.gm / radius))
 
     def prime(self, radius):
-        return self.halo.prime(radius) + self.gm / radius**2
+        stars = self.stellar.prime(radius) if self.stellar is not None else 0.0
+        return self.halo.prime(radius) + stars + self.gm / radius**2
 
 
 class _RadialDensity:
@@ -696,6 +706,8 @@ def solve_self_consistent(
     _density_evaluator=None,
     diagnostics: dict | None = None,
     progress_callback=None,
+    stellar_potential=None,
+    stellar_in_initial=True,
 ):
     """Iterate the appendix-A action map, density integral and halo Poisson solve.
 
@@ -720,6 +732,16 @@ def solve_self_consistent(
     elapsed times are summed; Poisson time spent inside a map or DF call
     is included in that call's time and must not be added to it again.
     ``progress_callback`` receives readable progress messages.
+
+    ``stellar_potential`` (optional) is a fixed, non-responding spherical
+    potential (see ``dm_spikes.stellar``). The initial DF is then the
+    Eddington inversion of the dark-matter density in halo + stars, and each
+    final potential is P[rho^(k)] + Phi_* - G M_bh / r. Stellar heating is not
+    modelled. An ``initial_potential`` that is already a ``HaloWithStars``
+    carries its own stellar part. With ``stellar_in_initial=False`` the stars
+    enter only the final potential: the initial DF is that of the halo alone,
+    so the DM responds adiabatically to the growth of both the stars and the
+    black hole (stars that grow together with the black hole).
     """
     if not callable(initial_density):
         raise TypeError("initial_density must be callable")
@@ -757,11 +779,30 @@ def solve_self_consistent(
     if not np.all(np.isfinite(previous)) or np.any(previous <= 0.0):
         raise ValueError("initial density must be positive and finite on the grid")
 
+    if type(stellar_in_initial) is not bool:
+        raise TypeError("stellar_in_initial must be boolean")
+    final_only_stars = None
+    if stellar_potential is not None and not stellar_in_initial:
+        if stellar_part(initial_potential) is not None:
+            raise ValueError("initial_potential carries stars but stellar_in_initial=False")
+        final_only_stars, stellar_potential = stellar_potential, None
+    if stellar_potential is not None and stellar_part(initial_potential) is None:
+        halo_initial = initial_potential if initial_potential is not None else make_initial_potential(
+            initial_density, boundary, G=gravity, r_ref=r_ref, diagnostics=diagnostics,
+        )
+        initial_potential = HaloWithStars(halo_initial, stellar_potential)
+    elif stellar_potential is not None and stellar_part(initial_potential) is not stellar_potential:
+        raise ValueError("initial_potential already carries a different stellar potential")
     phi_initial, initial_df = _initial_state(
         initial_density, boundary, r_ref, gravity,
         initial_potential, initial_df, eddington_kwargs,
         diagnostics=diagnostics,
     )
+    # Halo-only reference (inner continuation, first trial) and fixed stars.
+    halo_initial, stars = halo_part(phi_initial), stellar_part(phi_initial)
+    if final_only_stars is not None:
+        stars = final_only_stars
+    bare = mass == 0.0 and stars is None
 
     map_options = dict(map_kwargs or {})
     map_options.setdefault("action_match_rtol", min(1e-5, epsrel / 10.0))
@@ -770,8 +811,8 @@ def solve_self_consistent(
     action_options.setdefault("epsabs", 0.0)
     map_options["radial_action_kwargs"] = action_options
 
-    current_potential = (phi_initial if mass == 0.0 else
-                         _TotalPotential(phi_initial, mass, gravity, light))
+    current_potential = (phi_initial if bare else
+                         _TotalPotential(halo_initial, mass, gravity, light, stars))
     history = []
     diagnostic_history = []
     for iteration in range(1, max_iterations + 1):
@@ -816,26 +857,26 @@ def solve_self_consistent(
         represented = _RadialDensity(grid, updated, initial_density)
         # The potential produced by this density is the next trial, including
         # on the converged iteration. The point mass is never passed to Poisson.
-        if mass == 0.0 and iteration == 1 and change < rtol:
+        if bare and iteration == 1 and change < rtol:
             candidate = phi_initial
         else:
             if (power_law_moments and boundary == "confining"
-                    and isinstance(phi_initial, PowerLawPotential)
-                    and gravity == phi_initial.gravity
+                    and isinstance(halo_initial, PowerLawPotential)
+                    and gravity == halo_initial.gravity
                     and getattr(initial_density, "power_law_parameters", None)
-                    == (phi_initial.rho0, phi_initial.r0, phi_initial.gamma)):
-                halo = PowerLawMomentPotential(represented, phi_initial, r_ref=r_ref,
+                    == (halo_initial.rho0, halo_initial.r0, halo_initial.gamma)):
+                halo = PowerLawMomentPotential(represented, halo_initial, r_ref=r_ref,
                                                 rtol=potential_rtol, diagnostics=diagnostics)
             else:
                 halo = _InnerContinuedPotential(
                     make_initial_potential(represented, boundary, G=gravity, r_ref=r_ref,
                                            diagnostics=diagnostics),
-                    phi_initial, float(grid[0]), represented.inner_scale,
+                    halo_initial, float(grid[0]), represented.inner_scale,
                 )
             if _potential_tabulator is not None:
                 halo = _potential_tabulator(halo, grid)
-            candidate = (halo if mass == 0.0 else
-                         _TotalPotential(halo, mass, gravity, light))
+            candidate = (halo if bare else
+                         _TotalPotential(halo, mass, gravity, light, stars))
         poisson_seconds = time.perf_counter() - poisson_started
         iteration_seconds = time.perf_counter() - iteration_started
         history.append({"iteration": iteration, "max_relative_density_change": change,

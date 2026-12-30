@@ -29,6 +29,7 @@ from .power_law_profile import cusp_profile
 from .power_law_actions import PowerLawActionTable, build_power_law_action_table
 from .poisson_moments import PowerLawMomentPotential
 from .pseudo_isothermal_sphere import isothermal_profile
+from .stellar import HaloWithStars, halo_part, stellar_part
 
 
 class ProfileConfigurationError(ValueError):
@@ -67,7 +68,7 @@ def _prepare(config):
         common = {"id", "engine", "radii", "M_bh", "G", "clight", "annihilation"}
         if engine == "numerical":
             _keys(config, common | {"density", "boundary", "r_ref", "eddington", "solver",
-                                    "tabulation"}, "profile")
+                                    "tabulation", "stellar"}, "profile")
         elif engine in ("analytic_power_law", "analytic_isothermal"):
             _keys(config, common | {"parameters"}, "profile")
         else:
@@ -100,6 +101,17 @@ def _prepare(config):
                 raise ValueError("density.factory must identify an importable module")
             if type(spec.get("parameters", {})) is not dict:
                 raise TypeError("density.parameters must be an object")
+            if "stellar" in config:
+                stars = config["stellar"]
+                _keys(stars, {"factory", "parameters", "in_initial"}, "stellar")
+                if type(stars.get("in_initial", True)) is not bool:
+                    raise TypeError("stellar.in_initial must be boolean")
+                if type(stars.get("factory")) is not str or stars["factory"].count(":") != 1:
+                    raise ValueError("stellar.factory must be an importable 'module:factory' string")
+                if type(stars.get("parameters", {})) is not dict:
+                    raise TypeError("stellar.parameters must be an object")
+                if config.get("boundary") != "finite_escape" or _exact_power_law(config):
+                    raise ValueError("a stellar potential requires a finite_escape, non-power-law halo")
             if config.get("boundary") not in ("finite_escape", "confining"):
                 raise ValueError("boundary must be finite_escape or confining")
             if config["boundary"] == "confining":
@@ -187,8 +199,34 @@ def _exact_power_law(config):
             and 0.0 < float(config["density"].get("parameters", {}).get("gamma", 0)) < 2.0)
 
 
+def _stellar_from_config(config):
+    """Fixed stellar potential from config['stellar'] (None if absent)."""
+    spec = config.get("stellar")
+    if spec is None:
+        return None
+    module, name = spec["factory"].split(":")
+    factory = importlib.import_module(module)
+    for part in name.split("."):
+        factory = getattr(factory, part)
+    return factory(**spec.get("parameters", {}), G=config.get("G", G))
+
+
+def _stars_in_initial(config):
+    return "stellar" in config and config["stellar"].get("in_initial", True)
+
+
+def _final_only_stars(config):
+    """Stars that enter only the final potential (grow with the black hole)."""
+    if "stellar" in config and not config["stellar"].get("in_initial", True):
+        return _stellar_from_config(config)
+    return None
+
+
 def _configured_initial_state(config, density, diagnostics=None):
     """Use the same initial energy convention in the parent and every worker."""
+    if _stars_in_initial(config):
+        phi_initial, distribution, _ = _direct_initial_state(config, density)
+        return phi_initial, distribution
     if _exact_power_law(config):
         options = config.get("eddington", {})
         if options.get("central_potential", 0.0) != 0.0:
@@ -212,6 +250,13 @@ def _direct_initial_state(config, density):
     }.get(config["density"]["factory"])
     initial_potential = (potential_factory(**parameters, G=config.get("G", G))
                          if potential_factory is not None else None)
+    stars = _stellar_from_config(config) if _stars_in_initial(config) else None
+    if stars is not None:
+        if initial_potential is None:
+            initial_potential = make_initial_potential(
+                density, config["boundary"], G=config.get("G", G), r_ref=config.get("r_ref"),
+            )
+        initial_potential = HaloWithStars(initial_potential, stars)
     eddington_options = dict(config.get("eddington", {}))
     if initial_potential is not None:
         if ("central_potential" in eddington_options
@@ -358,6 +403,7 @@ def _initialize_radial_worker(config, table_data=None, diagnostics=False):
         "config": config, "density": density, "phi_initial": phi_initial,
         "initial_df": initial_df, "iteration": None, "profile": None,
         "action_table": action_table,
+        "final_only_stars": _final_only_stars(config),
         "counters": counters,
         "initial_setup": {"initial_seconds": time.perf_counter() - started,
                           **difference(counters or {}, {})},
@@ -397,21 +443,25 @@ def _radial_block(iteration, grid, previous, start, radii, map_options, epsrel, 
         before_setup = dict(state["counters"] or {})
         config = state["config"]
         mass, gravity = config["M_bh"], config.get("G", G)
+        halo_initial = halo_part(state["phi_initial"])
+        stars = stellar_part(state["phi_initial"])
+        if stars is None:
+            stars = state.get("final_only_stars")
         if iteration == 1:
-            halo = state["phi_initial"]
+            halo = halo_initial
         else:
             represented = _RadialDensity(grid, previous, state["density"])
             if isinstance(potential_table_data, dict) and potential_table_data.get("kind") == "power_law_moments":
                 with _read_moment_data(potential_table_data) as data:
                     halo = PowerLawMomentPotential(
-                        represented, state["phi_initial"], r_ref=config["r_ref"],
+                        represented, halo_initial, r_ref=config["r_ref"],
                         rtol=data["rtol"], table_data=data, diagnostics=state["counters"],
                     )
             elif _exact_power_law(config) and config.get("tabulation", {}).get("final_potential", True):
                 # Standalone/private worker calls may have no parent table.
                 # The public parallel driver always supplies the shared table.
                 halo = PowerLawMomentPotential(
-                    represented, state["phi_initial"], r_ref=config["r_ref"],
+                    represented, halo_initial, r_ref=config["r_ref"],
                     rtol=config.get("tabulation", {}).get("potential_rtol", 1e-9),
                     diagnostics=state["counters"],
                 )
@@ -421,13 +471,13 @@ def _radial_block(iteration, grid, previous, start, radii, map_options, epsrel, 
                         represented, config["boundary"], G=gravity, r_ref=config.get("r_ref"),
                         diagnostics=state["counters"],
                     ),
-                    state["phi_initial"], float(grid[0]), represented.inner_scale,
+                    halo_initial, float(grid[0]), represented.inner_scale,
                 )
                 if potential_table_data is not None:
                     halo = TabulatedPotential(halo, *potential_table_data)
-        potential = (halo if mass == 0.0 else
+        potential = (halo if mass == 0.0 and stars is None else
                      _TotalPotential(halo, mass, gravity,
-                                     config.get("clight", C_LIGHT)))
+                                     config.get("clight", C_LIGHT), stars))
         local_map_options = dict(map_options)
         if state.get("action_table") is not None:
             local_map_options["initial_action_table"] = state["action_table"]
@@ -673,6 +723,8 @@ def _execute(config, *, max_workers=None, block_size=1, inner_threads=1,
                 return_on_max_iterations=return_on_max_iterations, **solver,
             )
             options.update(diagnostics=counters, progress_callback=report)
+            if _final_only_stars(config) is not None:
+                options.update(stellar_potential=_final_only_stars(config), stellar_in_initial=False)
             if _exact_power_law(config):
                 settings = config.get("tabulation", {})
                 options.update(power_law_moments=settings.get("final_potential", True),

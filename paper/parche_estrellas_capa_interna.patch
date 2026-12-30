@@ -1,0 +1,586 @@
+diff -ruN a/src/dm_spikes/final_profile.py b/src/dm_spikes/final_profile.py
+--- a/src/dm_spikes/final_profile.py	2026-12-28 21:12:34.676698650 +0000
++++ b/src/dm_spikes/final_profile.py	2026-12-29 00:58:06.784159062 +0000
+@@ -25,6 +25,7 @@
+ from .eddington import make_eddington_df
+ from .initial_profile import make_initial_potential
+ from .density_models import PowerLawPotential
++from .stellar import HaloWithStars, halo_part, stellar_part
+ from .power_law_density import PowerLawDensityIntegral
+ from .poisson_moments import PowerLawMomentPotential
+ from ._diagnostics import difference, evaluate_radius, radius_message, timed_call, totals
+@@ -416,8 +417,10 @@
+ 
+     radial_center_allowed = True
+ 
+-    def __init__(self, halo, mass, gravity, clight=C_LIGHT):
++    def __init__(self, halo, mass, gravity, clight=C_LIGHT, stellar=None):
+         self.halo = halo
++        # Optional fixed (non-responding) stellar potential; never passed to Poisson.
++        self.stellar = stellar
+         self.gm = gravity * mass
+         light = float(clight)
+         if not math.isfinite(light) or light <= 0.0:
+@@ -425,19 +428,26 @@
+         self.capture_angular_momentum = 4.0 * self.gm / light
+         # Only declared nonnegative spherical mass models expose this hook.
+         # A generic callable (even one with prime) retains minimization.
+-        if callable(getattr(halo, "log_circular_momentum_squared", None)):
++        if (callable(getattr(halo, "log_circular_momentum_squared", None))
++                and (stellar is None
++                     or callable(getattr(stellar, "log_circular_momentum_squared", None)))):
+             self.log_circular_momentum_squared = self._log_circular_momentum_squared
+ 
+     def _log_circular_momentum_squared(self, log_radius):
+         halo = self.halo.log_circular_momentum_squared(log_radius)
+         central = math.log(self.gm) + log_radius if self.gm else -math.inf
++        if self.stellar is not None:
++            halo = float(np.logaddexp(halo, self.stellar.log_circular_momentum_squared(log_radius)))
+         return float(np.logaddexp(halo, central))
+ 
+     def __call__(self, radius):
+-        return math.fsum((self.halo(radius), -self.gm / radius))
++        if self.stellar is None:
++            return math.fsum((self.halo(radius), -self.gm / radius))
++        return math.fsum((self.halo(radius), self.stellar(radius), -self.gm / radius))
+ 
+     def prime(self, radius):
+-        return self.halo.prime(radius) + self.gm / radius**2
++        stars = self.stellar.prime(radius) if self.stellar is not None else 0.0
++        return self.halo.prime(radius) + stars + self.gm / radius**2
+ 
+ 
+ class _RadialDensity:
+@@ -696,6 +706,8 @@
+     _density_evaluator=None,
+     diagnostics: dict | None = None,
+     progress_callback=None,
++    stellar_potential=None,
++    stellar_in_initial=True,
+ ):
+     """Iterate the appendix-A action map, density integral and halo Poisson solve.
+ 
+@@ -720,6 +732,16 @@
+     elapsed times are summed; Poisson time spent inside a map or DF call
+     is included in that call's time and must not be added to it again.
+     ``progress_callback`` receives readable progress messages.
++
++    ``stellar_potential`` (optional) is a fixed, non-responding spherical
++    potential (see ``dm_spikes.stellar``). The initial DF is then the
++    Eddington inversion of the dark-matter density in halo + stars, and each
++    final potential is P[rho^(k)] + Phi_* - G M_bh / r. Stellar heating is not
++    modelled. An ``initial_potential`` that is already a ``HaloWithStars``
++    carries its own stellar part. With ``stellar_in_initial=False`` the stars
++    enter only the final potential: the initial DF is that of the halo alone,
++    so the DM responds adiabatically to the growth of both the stars and the
++    black hole (stars that grow together with the black hole).
+     """
+     if not callable(initial_density):
+         raise TypeError("initial_density must be callable")
+@@ -757,11 +779,30 @@
+     if not np.all(np.isfinite(previous)) or np.any(previous <= 0.0):
+         raise ValueError("initial density must be positive and finite on the grid")
+ 
++    if type(stellar_in_initial) is not bool:
++        raise TypeError("stellar_in_initial must be boolean")
++    final_only_stars = None
++    if stellar_potential is not None and not stellar_in_initial:
++        if stellar_part(initial_potential) is not None:
++            raise ValueError("initial_potential carries stars but stellar_in_initial=False")
++        final_only_stars, stellar_potential = stellar_potential, None
++    if stellar_potential is not None and stellar_part(initial_potential) is None:
++        halo_initial = initial_potential if initial_potential is not None else make_initial_potential(
++            initial_density, boundary, G=gravity, r_ref=r_ref, diagnostics=diagnostics,
++        )
++        initial_potential = HaloWithStars(halo_initial, stellar_potential)
++    elif stellar_potential is not None and stellar_part(initial_potential) is not stellar_potential:
++        raise ValueError("initial_potential already carries a different stellar potential")
+     phi_initial, initial_df = _initial_state(
+         initial_density, boundary, r_ref, gravity,
+         initial_potential, initial_df, eddington_kwargs,
+         diagnostics=diagnostics,
+     )
++    # Halo-only reference (inner continuation, first trial) and fixed stars.
++    halo_initial, stars = halo_part(phi_initial), stellar_part(phi_initial)
++    if final_only_stars is not None:
++        stars = final_only_stars
++    bare = mass == 0.0 and stars is None
+ 
+     map_options = dict(map_kwargs or {})
+     map_options.setdefault("action_match_rtol", min(1e-5, epsrel / 10.0))
+@@ -770,8 +811,8 @@
+     action_options.setdefault("epsabs", 0.0)
+     map_options["radial_action_kwargs"] = action_options
+ 
+-    current_potential = (phi_initial if mass == 0.0 else
+-                         _TotalPotential(phi_initial, mass, gravity, light))
++    current_potential = (phi_initial if bare else
++                         _TotalPotential(halo_initial, mass, gravity, light, stars))
+     history = []
+     diagnostic_history = []
+     for iteration in range(1, max_iterations + 1):
+@@ -816,26 +857,26 @@
+         represented = _RadialDensity(grid, updated, initial_density)
+         # The potential produced by this density is the next trial, including
+         # on the converged iteration. The point mass is never passed to Poisson.
+-        if mass == 0.0 and iteration == 1 and change < rtol:
++        if bare and iteration == 1 and change < rtol:
+             candidate = phi_initial
+         else:
+             if (power_law_moments and boundary == "confining"
+-                    and isinstance(phi_initial, PowerLawPotential)
+-                    and gravity == phi_initial.gravity
++                    and isinstance(halo_initial, PowerLawPotential)
++                    and gravity == halo_initial.gravity
+                     and getattr(initial_density, "power_law_parameters", None)
+-                    == (phi_initial.rho0, phi_initial.r0, phi_initial.gamma)):
+-                halo = PowerLawMomentPotential(represented, phi_initial, r_ref=r_ref,
++                    == (halo_initial.rho0, halo_initial.r0, halo_initial.gamma)):
++                halo = PowerLawMomentPotential(represented, halo_initial, r_ref=r_ref,
+                                                 rtol=potential_rtol, diagnostics=diagnostics)
+             else:
+                 halo = _InnerContinuedPotential(
+                     make_initial_potential(represented, boundary, G=gravity, r_ref=r_ref,
+                                            diagnostics=diagnostics),
+-                    phi_initial, float(grid[0]), represented.inner_scale,
++                    halo_initial, float(grid[0]), represented.inner_scale,
+                 )
+             if _potential_tabulator is not None:
+                 halo = _potential_tabulator(halo, grid)
+-            candidate = (halo if mass == 0.0 else
+-                         _TotalPotential(halo, mass, gravity, light))
++            candidate = (halo if bare else
++                         _TotalPotential(halo, mass, gravity, light, stars))
+         poisson_seconds = time.perf_counter() - poisson_started
+         iteration_seconds = time.perf_counter() - iteration_started
+         history.append({"iteration": iteration, "max_relative_density_change": change,
+diff -ruN a/src/dm_spikes/initial_profile.py b/src/dm_spikes/initial_profile.py
+--- a/src/dm_spikes/initial_profile.py	2026-12-28 21:12:34.676762110 +0000
++++ b/src/dm_spikes/initial_profile.py	2026-12-29 00:58:06.783424426 +0000
+@@ -38,6 +38,8 @@
+ _MASS_MIN_LOG_SPAN = 64.0
+ _LOG_SMALLEST_RADIUS = math.log(np.nextafter(0.0, 1.0)) + 2.0
+ _SECOND_RTOL = 1e-5
++_TINY_PIECE = 1e-9
++_TINY_RULE = np.polynomial.legendre.leggauss(5)
+ 
+ 
+ def _positive_radius(value: float) -> float:
+@@ -119,6 +121,21 @@
+             for left, right in zip(edges[:-1], edges[1:]):
+                 if left == right:
+                     continue
++                if right - left <= _TINY_PIECE * max(1.0, abs(left), abs(right)):
++                    # A piece a few ulps wide appears when a panel edge lands
++                    # next to a density breakpoint (e.g. the first grid radius
++                    # at 4.001 R_S). QUADPACK cannot resolve its roundoff; the
++                    # integrand is smooth there, so a fixed Gauss rule is exact
++                    # to the precision of the piece itself.
++                    middle, half = 0.5 * (left + right), 0.5 * (right - left)
++                    value = half * math.fsum(
++                        float(weight) * float(integrand(middle + half * float(node)))
++                        for node, weight in zip(*_TINY_RULE)
++                    )
++                    if not math.isfinite(value):
++                        raise ArithmeticError(f"{name} returned a non-finite value")
++                    terms.append(value)
++                    continue
+                 try:
+                     value, error = timed_call(self._diagnostics, "poisson", quad,
+                         integrand, left, right, epsabs=0.0, epsrel=_QUAD_RTOL, limit=200,
+diff -ruN a/src/dm_spikes/profile_jobs.py b/src/dm_spikes/profile_jobs.py
+--- a/src/dm_spikes/profile_jobs.py	2026-12-28 21:12:34.676931427 +0000
++++ b/src/dm_spikes/profile_jobs.py	2026-12-29 00:58:06.783677972 +0000
+@@ -29,6 +29,7 @@
+ from .power_law_actions import PowerLawActionTable, build_power_law_action_table
+ from .poisson_moments import PowerLawMomentPotential
+ from .pseudo_isothermal_sphere import isothermal_profile
++from .stellar import HaloWithStars, halo_part, stellar_part
+ 
+ 
+ class ProfileConfigurationError(ValueError):
+@@ -67,7 +68,7 @@
+         common = {"id", "engine", "radii", "M_bh", "G", "clight", "annihilation"}
+         if engine == "numerical":
+             _keys(config, common | {"density", "boundary", "r_ref", "eddington", "solver",
+-                                    "tabulation"}, "profile")
++                                    "tabulation", "stellar"}, "profile")
+         elif engine in ("analytic_power_law", "analytic_isothermal"):
+             _keys(config, common | {"parameters"}, "profile")
+         else:
+@@ -100,6 +101,17 @@
+                 raise ValueError("density.factory must identify an importable module")
+             if type(spec.get("parameters", {})) is not dict:
+                 raise TypeError("density.parameters must be an object")
++            if "stellar" in config:
++                stars = config["stellar"]
++                _keys(stars, {"factory", "parameters", "in_initial"}, "stellar")
++                if type(stars.get("in_initial", True)) is not bool:
++                    raise TypeError("stellar.in_initial must be boolean")
++                if type(stars.get("factory")) is not str or stars["factory"].count(":") != 1:
++                    raise ValueError("stellar.factory must be an importable 'module:factory' string")
++                if type(stars.get("parameters", {})) is not dict:
++                    raise TypeError("stellar.parameters must be an object")
++                if config.get("boundary") != "finite_escape" or _exact_power_law(config):
++                    raise ValueError("a stellar potential requires a finite_escape, non-power-law halo")
+             if config.get("boundary") not in ("finite_escape", "confining"):
+                 raise ValueError("boundary must be finite_escape or confining")
+             if config["boundary"] == "confining":
+@@ -187,8 +199,34 @@
+             and 0.0 < float(config["density"].get("parameters", {}).get("gamma", 0)) < 2.0)
+ 
+ 
++def _stellar_from_config(config):
++    """Fixed stellar potential from config['stellar'] (None if absent)."""
++    spec = config.get("stellar")
++    if spec is None:
++        return None
++    module, name = spec["factory"].split(":")
++    factory = importlib.import_module(module)
++    for part in name.split("."):
++        factory = getattr(factory, part)
++    return factory(**spec.get("parameters", {}), G=config.get("G", G))
++
++
++def _stars_in_initial(config):
++    return "stellar" in config and config["stellar"].get("in_initial", True)
++
++
++def _final_only_stars(config):
++    """Stars that enter only the final potential (grow with the black hole)."""
++    if "stellar" in config and not config["stellar"].get("in_initial", True):
++        return _stellar_from_config(config)
++    return None
++
++
+ def _configured_initial_state(config, density, diagnostics=None):
+     """Use the same initial energy convention in the parent and every worker."""
++    if _stars_in_initial(config):
++        phi_initial, distribution, _ = _direct_initial_state(config, density)
++        return phi_initial, distribution
+     if _exact_power_law(config):
+         options = config.get("eddington", {})
+         if options.get("central_potential", 0.0) != 0.0:
+@@ -212,6 +250,13 @@
+     }.get(config["density"]["factory"])
+     initial_potential = (potential_factory(**parameters, G=config.get("G", G))
+                          if potential_factory is not None else None)
++    stars = _stellar_from_config(config) if _stars_in_initial(config) else None
++    if stars is not None:
++        if initial_potential is None:
++            initial_potential = make_initial_potential(
++                density, config["boundary"], G=config.get("G", G), r_ref=config.get("r_ref"),
++            )
++        initial_potential = HaloWithStars(initial_potential, stars)
+     eddington_options = dict(config.get("eddington", {}))
+     if initial_potential is not None:
+         if ("central_potential" in eddington_options
+@@ -358,6 +403,7 @@
+         "config": config, "density": density, "phi_initial": phi_initial,
+         "initial_df": initial_df, "iteration": None, "profile": None,
+         "action_table": action_table,
++        "final_only_stars": _final_only_stars(config),
+         "counters": counters,
+         "initial_setup": {"initial_seconds": time.perf_counter() - started,
+                           **difference(counters or {}, {})},
+@@ -397,21 +443,25 @@
+         before_setup = dict(state["counters"] or {})
+         config = state["config"]
+         mass, gravity = config["M_bh"], config.get("G", G)
++        halo_initial = halo_part(state["phi_initial"])
++        stars = stellar_part(state["phi_initial"])
++        if stars is None:
++            stars = state.get("final_only_stars")
+         if iteration == 1:
+-            halo = state["phi_initial"]
++            halo = halo_initial
+         else:
+             represented = _RadialDensity(grid, previous, state["density"])
+             if isinstance(potential_table_data, dict) and potential_table_data.get("kind") == "power_law_moments":
+                 with _read_moment_data(potential_table_data) as data:
+                     halo = PowerLawMomentPotential(
+-                        represented, state["phi_initial"], r_ref=config["r_ref"],
++                        represented, halo_initial, r_ref=config["r_ref"],
+                         rtol=data["rtol"], table_data=data, diagnostics=state["counters"],
+                     )
+             elif _exact_power_law(config) and config.get("tabulation", {}).get("final_potential", True):
+                 # Standalone/private worker calls may have no parent table.
+                 # The public parallel driver always supplies the shared table.
+                 halo = PowerLawMomentPotential(
+-                    represented, state["phi_initial"], r_ref=config["r_ref"],
++                    represented, halo_initial, r_ref=config["r_ref"],
+                     rtol=config.get("tabulation", {}).get("potential_rtol", 1e-9),
+                     diagnostics=state["counters"],
+                 )
+@@ -421,13 +471,13 @@
+                         represented, config["boundary"], G=gravity, r_ref=config.get("r_ref"),
+                         diagnostics=state["counters"],
+                     ),
+-                    state["phi_initial"], float(grid[0]), represented.inner_scale,
++                    halo_initial, float(grid[0]), represented.inner_scale,
+                 )
+                 if potential_table_data is not None:
+                     halo = TabulatedPotential(halo, *potential_table_data)
+-        potential = (halo if mass == 0.0 else
++        potential = (halo if mass == 0.0 and stars is None else
+                      _TotalPotential(halo, mass, gravity,
+-                                     config.get("clight", C_LIGHT)))
++                                     config.get("clight", C_LIGHT), stars))
+         local_map_options = dict(map_options)
+         if state.get("action_table") is not None:
+             local_map_options["initial_action_table"] = state["action_table"]
+@@ -673,6 +723,8 @@
+                 return_on_max_iterations=return_on_max_iterations, **solver,
+             )
+             options.update(diagnostics=counters, progress_callback=report)
++            if _final_only_stars(config) is not None:
++                options.update(stellar_potential=_final_only_stars(config), stellar_in_initial=False)
+             if _exact_power_law(config):
+                 settings = config.get("tabulation", {})
+                 options.update(power_law_moments=settings.get("final_potential", True),
+diff -ruN a/src/dm_spikes/stellar.py b/src/dm_spikes/stellar.py
+--- a/src/dm_spikes/stellar.py	1970-01-01 00:00:00.000000000 +0000
++++ b/src/dm_spikes/stellar.py	2026-12-29 19:57:53.464743066 +0000
+@@ -0,0 +1,242 @@
++"""Fixed (non-responding) stellar potential added to the dark-matter problem.
++
++Physical model
++--------------
++The stars are an *external, fixed* spherical potential Phi_*(r):
++
++* they are present with the same profile before and after black-hole growth
++  (the stellar cluster does not respond adiabatically to the black hole);
++* the initial dark-matter distribution function is the Eddington inversion of
++  the dark-matter density in the total initial potential Phi_DM + Phi_*;
++* the final potential is P[rho_DM^(k)] + Phi_* - G M_bh / r;
++* dynamical heating of the dark matter by the stars is NOT modelled.
++
++The default profile is the spherical two-component Dehnen (gamma-model) fit of
++Chatzopoulos et al. (2015, MNRAS 447, 948; arXiv:1403.5266, Eq. 4) to the
++Milky Way nuclear star cluster star counts: gamma1 = 0.51, a1 = 99 arcsec,
++gamma2 = 0.07, a2 = 2376 arcsec, M2/M1 = 105.45.  Its absolute normalisation
++is the dynamical mass M_*(r < 100 arcsec) = 8.94e6 Msun at R0 = 8.27 kpc
++(same paper, Eqs. 25 and 29).  Each Dehnen component has a closed-form
++potential and finite mass, so no truncation radius is needed.
++"""
++
++from __future__ import annotations
++
++import math
++
++import numpy as np
++
++from .constants import G as DEFAULT_G
++
++ARCSEC_RAD = math.pi / (180.0 * 3600.0)
++
++
++def _positive(value, name):
++    value = float(value)
++    if not math.isfinite(value) or value <= 0.0:
++        raise ValueError(f"{name} must be positive and finite")
++    return value
++
++
++def _radius(value):
++    value = float(value)
++    if not math.isfinite(value) or value <= 0.0:
++        raise ValueError("radius must be positive and finite")
++    return value
++
++
++class DehnenPotential:
++    """Dehnen (1993) gamma-model, 0 <= gamma < 2, in pc, Msun and km/s.
++
++    rho = (3-g) M a / [4 pi r^g (r+a)^(4-g)],  M(<r) = M [r/(r+a)]^(3-g),
++    Phi = -G M / a * {1 - [r/(r+a)]^(2-g)} / (2-g).
++    """
++
++    radial_center_allowed = True
++
++    def __init__(self, *, total_mass, scale_radius, gamma, G=DEFAULT_G):
++        self.total_mass = _positive(total_mass, "total_mass")
++        self.scale_radius = _positive(scale_radius, "scale_radius")
++        self.gamma = float(gamma)
++        if not 0.0 <= self.gamma < 2.0:
++            raise ValueError("gamma must lie in [0, 2) for a finite central potential")
++        self.gravity = _positive(G, "G")
++        self.gm = self.gravity * self.total_mass
++        self.central_potential = -self.gm / (self.scale_radius * (2.0 - self.gamma))
++
++    def _log_ratio(self, radius):
++        # log[r/(r+a)] without cancellation for r << a or r >> a.
++        return -math.log1p(self.scale_radius / radius)
++
++    def density(self, radius):
++        r = _radius(radius)
++        a, g = self.scale_radius, self.gamma
++        return ((3.0 - g) * self.total_mass * a / (4.0 * math.pi)
++                * math.exp(-g * math.log(r) - (4.0 - g) * math.log(r + a)))
++
++
++    def enclosed_mass(self, radius):
++        r = _radius(radius)
++        return self.total_mass * math.exp((3.0 - self.gamma) * self._log_ratio(r))
++
++    def offset_from_center(self, radius):
++        r = _radius(radius)
++        return -self.central_potential * math.exp((2.0 - self.gamma) * self._log_ratio(r))
++
++    def __call__(self, radius):
++        r = _radius(radius)
++        # 1 - x^(2-g) with x = r/(r+a): use expm1 for r << a.
++        return self.central_potential * -math.expm1((2.0 - self.gamma) * self._log_ratio(r))
++
++    def prime(self, radius):
++        r = _radius(radius)
++        return self.gravity * self.enclosed_mass(r) / (r * r)
++
++    def second(self, radius):
++        r = _radius(radius)
++        a, g = self.scale_radius, self.gamma
++        # d/dr [G M r^(1-g) (r+a)^(g-3)], without the 4 pi G rho - 2 Phi'/r cancellation.
++        return (self.gm * ((1.0 - g) * a - 2.0 * r)
++                * math.exp(-g * math.log(r) + (g - 4.0) * math.log(r + a)))
++
++    def log_circular_momentum_squared(self, log_radius):
++        """log(G M(<r) r), used for circular-orbit searches."""
++        r = math.exp(log_radius)
++        return (math.log(self.gm) + (3.0 - self.gamma) * self._log_ratio(r) + log_radius)
++
++
++class CompositeStellarPotential:
++    """Sum of fixed spherical components exposing the same interface."""
++
++    radial_center_allowed = True
++
++    def __init__(self, components):
++        self.components = tuple(components)
++        if not self.components:
++            raise ValueError("at least one stellar component is required")
++        self.central_potential = math.fsum(c.central_potential for c in self.components)
++        self.total_mass = math.fsum(c.total_mass for c in self.components)
++
++    def density(self, radius):
++        return math.fsum(c.density(radius) for c in self.components)
++
++    def enclosed_mass(self, radius):
++        return math.fsum(c.enclosed_mass(radius) for c in self.components)
++
++    def offset_from_center(self, radius):
++        return math.fsum(c.offset_from_center(radius) for c in self.components)
++
++    def __call__(self, radius):
++        return math.fsum(c(radius) for c in self.components)
++
++    def prime(self, radius):
++        return math.fsum(c.prime(radius) for c in self.components)
++
++    def second(self, radius):
++        return math.fsum(c.second(radius) for c in self.components)
++
++    def log_circular_momentum_squared(self, log_radius):
++        values = [c.log_circular_momentum_squared(log_radius) for c in self.components]
++        return float(np.logaddexp.reduce(values))
++
++
++def dehnen_stars(*, total_mass, scale_radius, gamma, G=DEFAULT_G):
++    """Single-component factory (useful for tests and sensitivity runs)."""
++    return CompositeStellarPotential([
++        DehnenPotential(total_mass=total_mass, scale_radius=scale_radius, gamma=gamma, G=G)
++    ])
++
++
++def chatzopoulos2015_nsc(*, mass_scale=1.0, distance_pc=8270.0,
++                         normalisation_mass=8.94e6, normalisation_arcsec=100.0,
++                         inner_gamma=0.51, G=DEFAULT_G):
++    """Spherical two-component NSC model of Chatzopoulos et al. (2015), Eq. 4.
++
++    ``mass_scale`` multiplies both components (sensitivity tests; 0 is not
++    allowed, use no stellar potential instead).  ``inner_gamma`` replaces the
++    inner slope 0.51 of the fit (sensitivity test only, e.g. 1.23 from
++    Gallego-Cano et al. 2018); the normalisation is kept.  Scale radii are converted
++    with ``distance_pc``; the normalisation is M_*(r < 100") = 8.94e6 Msun.
++    """
++    scale = _positive(mass_scale, "mass_scale")
++    pc_per_arcsec = _positive(distance_pc, "distance_pc") * ARCSEC_RAD
++    gamma1 = float(inner_gamma)
++    if not 0.0 <= gamma1 < 2.0:
++        raise ValueError("inner_gamma must be in [0, 2)")
++    a1 = 99.0 * pc_per_arcsec
++    gamma2, a2 = 0.07, 2376.0 * pc_per_arcsec
++    ratio = 105.45
++    r_norm = _positive(normalisation_arcsec, "normalisation_arcsec") * pc_per_arcsec
++    m_norm = _positive(normalisation_mass, "normalisation_mass")
++    g1_fit = 0.51
++    fraction = ((r_norm / (r_norm + a1))**(3.0 - g1_fit)
++                + ratio * (r_norm / (r_norm + a2))**(3.0 - gamma2))
++    mass1 = m_norm / fraction            # fitted inner mass (gamma1 = 0.51)
++    mass2 = ratio * mass1                # outer component, always as fitted
++    if gamma1 != g1_fit:
++        # Sensitivity variant: new inner slope, outer component unchanged,
++        # inner mass renormalised so that M_*(r < r_norm) is still m_norm.
++        inner = m_norm - mass2 * (r_norm / (r_norm + a2))**(3.0 - gamma2)
++        mass1 = inner / (r_norm / (r_norm + a1))**(3.0 - gamma1)
++    return CompositeStellarPotential([
++        DehnenPotential(total_mass=scale * mass1, scale_radius=a1, gamma=gamma1, G=G),
++        DehnenPotential(total_mass=scale * mass2, scale_radius=a2, gamma=gamma2, G=G),
++    ])
++
++
++class HaloWithStars:
++    """Initial potential = halo (responding) + stars (fixed).
++
++    ``halo_part`` is the dark-matter potential used as the inner continuation
++    reference and as the first-iteration halo; ``stellar_part`` is added to
++    every final potential.  The density hook ``total_density`` returns
++    rho_DM + rho_* for the Poisson identity used by Eddington's inversion.
++    """
++
++    radial_center_allowed = True
++
++    def __init__(self, halo, stellar):
++        self.halo_part = halo
++        self.stellar_part = stellar
++        if not callable(getattr(halo, "prime", None)):
++            raise TypeError("halo potential must expose prime")
++        halo_center = getattr(halo, "central_potential", None)
++        if halo_center is not None:
++            self.central_potential = float(halo_center) + stellar.central_potential
++        if callable(getattr(halo, "offset_from_center", None)) and halo_center is not None:
++            self.offset_from_center = self._offset_from_center
++        if callable(getattr(halo, "second", None)):
++            self.second = self._second
++        if callable(getattr(halo, "log_circular_momentum_squared", None)):
++            self.log_circular_momentum_squared = self._log_circular_momentum_squared
++
++    def __call__(self, radius):
++        return math.fsum((self.halo_part(radius), self.stellar_part(radius)))
++
++    def prime(self, radius):
++        return self.halo_part.prime(radius) + self.stellar_part.prime(radius)
++
++    def _second(self, radius):
++        return self.halo_part.second(radius) + self.stellar_part.second(radius)
++
++    def _offset_from_center(self, radius):
++        return math.fsum((self.halo_part.offset_from_center(radius),
++                          self.stellar_part.offset_from_center(radius)))
++
++    def _log_circular_momentum_squared(self, log_radius):
++        return float(np.logaddexp(self.halo_part.log_circular_momentum_squared(log_radius),
++                                  self.stellar_part.log_circular_momentum_squared(log_radius)))
++
++
++def halo_part(potential):
++    return getattr(potential, "halo_part", potential)
++
++
++def stellar_part(potential):
++    return getattr(potential, "stellar_part", None)
++
++
++__all__ = [
++    "DehnenPotential", "CompositeStellarPotential", "HaloWithStars",
++    "dehnen_stars", "chatzopoulos2015_nsc", "halo_part", "stellar_part",
++]

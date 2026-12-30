@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below, together with the accompanying paper."
+title: "dm-spikes: self-consistent adiabatic dark-matter spikes around black holes"
+version: 1.0.0
+license: MIT
+repository-code: "https://github.com/MagneticFungi/DM-spikes"
+authors:
+  - family-names: Asto
+    given-names: Luis
+    affiliation: "Pontificia Universidad Católica del Perú"
+  - family-names: Luzquiños
+    given-names: David Alonso
+    affiliation: "Pontificia Universidad Católica del Perú"
+  - family-names: Casimiro
+    given-names: J.
+    affiliation: "Pontificia Universidad Católica del Perú"
+  - family-names: Choque Quispe
+    given-names: David
+    affiliation: "Pontificia Universidad Católica del Perú"
+keywords:
+  - dark matter
+  - black holes
+  - adiabatic growth
+  - dark-matter spikes
+  - J-factor

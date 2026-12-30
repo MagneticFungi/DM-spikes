@@ -1,0 +1,16 @@
+ITER 1 10571.477473336574 66
+ITER 2 0.18983176334060925 136
+ITER 3 0.04859215355905899 204
+ITER 4 0.01698899285985278 273
+ITER 5 0.0068763257601502925 341
+ITER 6 0.0028769310144405313 411
+ITER 7 0.0012786033163716404 481
+ITER 8 0.0005771153421150199 550
+ITER 9 0.0002628763859198191 618
+ITER 10 0.0001205845042058229 686
+ITER 11 5.560138424232086e-05 754
+Traceback (most recent call last):
+  File "/tmp/w/scripts/run_qhs2.py", line 18, in <module>
+    np.savez(out, r=np.asarray(res.radii), rho=np.asarray(res.density), conv=res.converged)
+                               ^^^^^^^^^
+AttributeError: 'dict' object has no attribute 'radii'

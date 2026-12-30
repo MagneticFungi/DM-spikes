@@ -38,6 +38,8 @@ _MASS_LOG_STEP = 2.0
 _MASS_MIN_LOG_SPAN = 64.0
 _LOG_SMALLEST_RADIUS = math.log(np.nextafter(0.0, 1.0)) + 2.0
 _SECOND_RTOL = 1e-5
+_TINY_PIECE = 1e-9
+_TINY_RULE = np.polynomial.legendre.leggauss(5)
 
 
 def _positive_radius(value: float) -> float:
@@ -118,6 +120,21 @@ class _InitialPotential:
             warnings.simplefilter("error", IntegrationWarning)
             for left, right in zip(edges[:-1], edges[1:]):
                 if left == right:
+                    continue
+                if right - left <= _TINY_PIECE * max(1.0, abs(left), abs(right)):
+                    # A piece a few ulps wide appears when a panel edge lands
+                    # next to a density breakpoint (e.g. the first grid radius
+                    # at 4.001 R_S). QUADPACK cannot resolve its roundoff; the
+                    # integrand is smooth there, so a fixed Gauss rule is exact
+                    # to the precision of the piece itself.
+                    middle, half = 0.5 * (left + right), 0.5 * (right - left)
+                    value = half * math.fsum(
+                        float(weight) * float(integrand(middle + half * float(node)))
+                        for node, weight in zip(*_TINY_RULE)
+                    )
+                    if not math.isfinite(value):
+                        raise ArithmeticError(f"{name} returned a non-finite value")
+                    terms.append(value)
                     continue
                 try:
                     value, error = timed_call(self._diagnostics, "poisson", quad,
